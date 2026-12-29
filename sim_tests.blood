@@ -71,6 +71,16 @@ test "the search finds breaks that really flip the outcome" {
     }
 }
 
+// A new cell has more MinD in its left half, so the order of the grid shows.
+test "the page gets the grid one slice of the cell after another" {
+    let f = cell.server.frame(cell.sim.Sim.new(cell.sim.Params {}, cell.sim.Grid.Fine))
+    let half = f.min_d.len() / 2
+    for i in 0..half {
+        assert f.min_d[i] == 1200
+        assert f.min_d[half + i] == 800
+    }
+}
+
 test "the web API starts, advances and refuses nonsense" {
     provide { std.tasks.PoolTasks, cell.server.App.Lab("<html>"), http.Call.Loopback } {
         assert http.call(.Get, "/").status == 200

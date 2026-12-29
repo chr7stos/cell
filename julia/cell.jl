@@ -1,5 +1,7 @@
 # Julia port of sim.blood, verdict.blood and breaker.blood. Same physics, same results.
-# @inbounds turns off array bounds checks in the hot loops; delete it to get them back.
+# Tuned for speed: grids are stored (z, r), so each loop runs along the cell and the membrane
+# is one contiguous column. `@simd ivdep` promises the compiler that the arrays don't overlap,
+# `muladd` lets it fuse multiply and add, and @inbounds turns off array bounds checks.
 module Cell
 
 const RADIUS = 0.5
@@ -17,12 +19,6 @@ Base.@kwdef struct Params
     speed::Float64 = 1.0
 end
 
-struct Site
-    at::Int
-    area::Float64
-    ratio::Float64
-end
-
 mutable struct Sim
     const p::Params
     const nz::Int
@@ -30,13 +26,11 @@ mutable struct Sim
     const h::Float64
     const dt::Float64
     steps::Int
-    atp::Matrix{Float64}      # (r, z): r varies fastest, same memory order as Blood
+    atp::Matrix{Float64}      # (z, r): z varies fastest; Blood stores r fastest
     adp::Matrix{Float64}
     e::Matrix{Float64}
-    const d::Vector{Float64}
+    const d::Vector{Float64}  # nz side sites, then nr sites on each end cap
     const de::Vector{Float64}
-    const sites::Vector{Site}
-    const volume::Vector{Float64}
     const inner::Vector{Float64}
     const outer::Vector{Float64}
     next_atp::Matrix{Float64}
@@ -52,61 +46,72 @@ function Sim(p::Params, grid::Symbol)
     h = RADIUS / nr
     nz = max(round(Int, p.length / h, RoundNearestTiesAway), 4)
     x = 0:nr-1
-    volume = @. π * (2x + 1) * h^3
     inner = @. x / (x + 0.5)
     outer = [r < nr - 1 ? (r + 1) / (r + 0.5) : 0.0 for r in x]
-    side = 2π * RADIUS * h
-    sites = [Site(z * nr, side, side / volume[nr]) for z in 1:nz]
-    for z in (1, nz), r in 1:nr
-        area = volume[r] / h
-        push!(sites, Site((z - 1) * nr + r, area, area / volume[r]))
-    end
-    atp = [p.min_d * (2(z - 1) < nz ? 1.2 : 0.8) * 0.5 for _ in 1:nr, z in 1:nz]
-    Sim(p, nz, nr, h, 0.2h^2 / DIFFUSION, 0, atp, copy(atp), fill(p.min_e, nr, nz),
-        zeros(length(sites)), zeros(length(sites)), sites, volume, inner, outer,
-        zeros(nr, nz), zeros(nr, nz), zeros(nr, nz))
+    atp = [p.min_d * (2(z - 1) < nz ? 1.2 : 0.8) * 0.5 for z in 1:nz, _ in 1:nr]
+    Sim(p, nz, nr, h, 0.2h^2 / DIFFUSION, 0, atp, copy(atp), fill(p.min_e, nz, nr),
+        zeros(nz + 2nr), zeros(nz + 2nr), inner, outer,
+        zeros(nz, nr), zeros(nz, nr), zeros(nz, nr))
 end
 
 time(s::Sim) = s.steps * s.dt
 
-function diffuse!(dst, src, inner, outer, a)
-    nr, nz = size(src)
-    @inbounds for z in 1:nz
-        w, e = max(z - 1, 1), min(z + 1, nz)
-        dst[1, z] = src[1, z] + a * (src[1, w] + src[1, e] - 2src[1, z] + outer[1] * (src[2, z] - src[1, z]))
-        for r in 2:nr-1
-            c = src[r, z]
-            flow = src[r, w] + src[r, e] - 2c + inner[r] * (src[r-1, z] - c) + outer[r] * (src[r+1, z] - c)
-            dst[r, z] = c + a * flow
+"One explicit diffusion step with sealed walls, plus MinD-ADP picking up ATP again."
+function diffuse!(s::Sim, a, rate)
+    (; atp, adp, e, next_atp, next_adp, next_e, inner, outer, nz, nr) = s
+    @inbounds for r in 1:nr
+        # At the axis and the wall one of these weights is zero, so the neighbour is never used.
+        i, o = max(r - 1, 1), min(r + 1, nr)
+        ai, ao = a * inner[r], a * outer[r]
+        keep = 1 - 2a - ai - ao
+        @inline spread(u, z, w, x) =
+            muladd(keep, u[z, r], muladd(a, u[w, r] + u[x, r], muladd(ai, u[z, i], ao * u[z, o])))
+        @inline function cell!(z, w, x)
+            t = spread(adp, z, w, x)
+            next_atp[z, r] = muladd(rate, t, spread(atp, z, w, x))
+            next_adp[z, r] = muladd(-rate, t, t)
+            next_e[z, r] = spread(e, z, w, x)
         end
-        dst[nr, z] = src[nr, z] + a * (src[nr, w] + src[nr, e] - 2src[nr, z] + inner[nr] * (src[nr-1, z] - src[nr, z]))
+        cell!(1, 1, 2)
+        @simd ivdep for z in 2:nz-1
+            cell!(z, z - 1, z + 1)
+        end
+        cell!(nz, nz - 1, nz)
+    end
+end
+
+"Reactions on `n` membrane patches; patch j touches grid cell `at + j * stride`."
+@inline function react!(s::Sim, k, ratio, n, site, at, stride)
+    (; d, de) = s
+    atp, adp, e = s.next_atp, s.next_adp, s.next_e
+    kr, half = k * s.p.release, 0.5 / ratio
+    @inbounds @simd ivdep for j in 1:n
+        i, c = site + j, at + j * stride
+        dj, ej, t, m = d[i], de[i], atp[c], e[c]
+        # No step may take more than half of what is there, so nothing goes negative.
+        # ifelse rather than min: min's NaN and signed-zero rules cost extra instructions.
+        want = muladd(ATTACH_COOPERATIVE, dj + ej, ATTACH) * k * t
+        attach = ifelse(want < half * t, want, half * t)
+        want = MIN_E_BINDING * k * dj * m
+        room = ifelse(half * m < 0.5dj, half * m, 0.5dj)
+        bind = ifelse(want < room, want, room)
+        release = kr * ej
+        d[i] = dj + attach - bind
+        de[i] = ej + bind - release
+        atp[c] = muladd(-ratio, attach, t)
+        adp[c] = muladd(ratio, release, adp[c])
+        e[c] = muladd(ratio, release - bind, m)
     end
 end
 
 function step!(s::Sim)
-    a = DIFFUSION * s.dt / s.h^2
-    atp, adp, e = s.next_atp, s.next_adp, s.next_e
-    diffuse!(atp, s.atp, s.inner, s.outer, a)
-    diffuse!(adp, s.adp, s.inner, s.outer, a)
-    diffuse!(e, s.e, s.inner, s.outer, a)
+    (; nz, nr, h) = s
     k = s.p.speed * s.dt
-    @inbounds for i in eachindex(atp, adp)
-        recharged = NUCLEOTIDE_EXCHANGE * k * adp[i]
-        atp[i] += recharged
-        adp[i] -= recharged
-    end
-    @inbounds for i in eachindex(s.sites, s.d, s.de)
-        site = s.sites[i]
-        at, d, de = site.at, s.d[i], s.de[i]
-        attach = min((ATTACH + ATTACH_COOPERATIVE * (d + de)) * k * atp[at], 0.5atp[at] / site.ratio)
-        bind = min(MIN_E_BINDING * d * k * e[at], min(0.5e[at] / site.ratio, 0.5d))
-        release = s.p.release * k * de
-        s.d[i] = d + attach - bind
-        s.de[i] = de + bind - release
-        atp[at] -= attach * site.ratio
-        adp[at] += release * site.ratio
-        e[at] += (release - bind) * site.ratio
-    end
+    diffuse!(s, DIFFUSION * s.dt / h^2, NUCLEOTIDE_EXCHANGE * k)
+    # Membrane area over the volume of the grid cell it touches: side wall, then the two ends.
+    react!(s, k, 2RADIUS / ((2nr - 1) * h^2), nz, 0, (nr - 1) * nz, 1)
+    react!(s, k, 1 / h, nr, nz, 1 - nz, nz)
+    react!(s, k, 1 / h, nr, nz + nr, 0, nz)
     s.atp, s.next_atp = s.next_atp, s.atp
     s.adp, s.next_adp = s.next_adp, s.adp
     s.e, s.next_e = s.next_e, s.e

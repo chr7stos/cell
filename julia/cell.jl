@@ -1,7 +1,8 @@
 # Julia port of sim.blood, verdict.blood and breaker.blood. Same physics, same results.
 # Tuned for speed: grids are stored (z, r), so each loop runs along the cell and the membrane
-# is one contiguous column. `@simd ivdep` promises the compiler that the arrays don't overlap,
-# `muladd` lets it fuse multiply and add, and @inbounds turns off array bounds checks.
+# is one contiguous column. `muladd` lets the compiler fuse multiply and add, and `@simd ivdep`
+# tells it that the arrays don't overlap. Bounds checks stay on: the hot loops take whole columns
+# and check their lengths once, so the compiler can prove that every index is safe.
 module Cell
 
 const RADIUS = 0.5
@@ -56,38 +57,58 @@ end
 
 time(s::Sim) = s.steps * s.dt
 
+"Stops unless every column has length n. After this the compiler can drop per-element checks."
+@inline same_length(n, columns...) =
+    all(c -> length(c) == n, columns) || throw(DimensionMismatch("columns differ in length"))
+
+column(u, r) = view(u, :, r)
+
 "One explicit diffusion step with sealed walls, plus MinD-ADP picking up ATP again."
 function diffuse!(s::Sim, a, rate)
-    (; atp, adp, e, next_atp, next_adp, next_e, inner, outer, nz, nr) = s
-    @inbounds for r in 1:nr
+    (; inner, outer, nr) = s
+    for r in 1:nr
         # At the axis and the wall one of these weights is zero, so the neighbour is never used.
         i, o = max(r - 1, 1), min(r + 1, nr)
-        ai, ao = a * inner[r], a * outer[r]
-        keep = 1 - 2a - ai - ao
-        @inline spread(u, z, w, x) =
-            muladd(keep, u[z, r], muladd(a, u[w, r] + u[x, r], muladd(ai, u[z, i], ao * u[z, o])))
-        @inline function cell!(z, w, x)
-            t = spread(adp, z, w, x)
-            next_atp[z, r] = muladd(rate, t, spread(atp, z, w, x))
-            next_adp[z, r] = muladd(-rate, t, t)
-            next_e[z, r] = spread(e, z, w, x)
-        end
-        cell!(1, 1, 2)
-        @simd ivdep for z in 2:nz-1
-            cell!(z, z - 1, z + 1)
-        end
-        cell!(nz, nz - 1, nz)
+        spread(dst, u) = diffuse_column!(column(dst, r), column(u, r), column(u, i), column(u, o),
+                                         a, a * inner[r], a * outer[r])
+        spread(s.next_atp, s.atp)
+        spread(s.next_adp, s.adp)
+        spread(s.next_e, s.e)
+        recharge!(column(s.next_atp, r), column(s.next_adp, r), rate)
     end
 end
 
-"Reactions on `n` membrane patches; patch j touches grid cell `at + j * stride`."
-@inline function react!(s::Sim, k, ratio, n, site, at, stride)
-    (; d, de) = s
-    atp, adp, e = s.next_atp, s.next_adp, s.next_e
-    kr, half = k * s.p.release, 0.5 / ratio
-    @inbounds @simd ivdep for j in 1:n
-        i, c = site + j, at + j * stride
-        dj, ej, t, m = d[i], de[i], atp[c], e[c]
+@inline function diffuse_column!(dst, here, in, out, a, ai, ao)
+    n = length(dst)
+    n >= 2 || throw(ArgumentError("the cell is too short"))
+    same_length(n, here, in, out)
+    keep = 1 - 2a - ai - ao
+    @inline cell(z, w, x) =
+        muladd(keep, here[z], muladd(a, here[w] + here[x], muladd(ai, in[z], ao * out[z])))
+    dst[1] = cell(1, 1, 2)
+    @simd ivdep for z in 2:n-1
+        dst[z] = cell(z, z - 1, z + 1)
+    end
+    dst[n] = cell(n, n - 1, n)
+end
+
+@inline function recharge!(atp, adp, rate)
+    n = length(atp)
+    same_length(n, adp)
+    @simd ivdep for z in 1:n
+        t = adp[z]
+        atp[z] = muladd(rate, t, atp[z])
+        adp[z] = muladd(-rate, t, t)
+    end
+end
+
+"Reactions on a strip of membrane (d, de) and the grid cells it touches (atp, adp, e)."
+function react!(d, de, atp, adp, e, k, kr, ratio)
+    n = length(d)
+    same_length(n, de, atp, adp, e)
+    half = 0.5 / ratio
+    @simd ivdep for j in 1:n
+        dj, ej, t, m = d[j], de[j], atp[j], e[j]
         # No step may take more than half of what is there, so nothing goes negative.
         # ifelse rather than min: min's NaN and signed-zero rules cost extra instructions.
         want = muladd(ATTACH_COOPERATIVE, dj + ej, ATTACH) * k * t
@@ -96,11 +117,11 @@ end
         room = ifelse(half * m < 0.5dj, half * m, 0.5dj)
         bind = ifelse(want < room, want, room)
         release = kr * ej
-        d[i] = dj + attach - bind
-        de[i] = ej + bind - release
-        atp[c] = muladd(-ratio, attach, t)
-        adp[c] = muladd(ratio, release, adp[c])
-        e[c] = muladd(ratio, release - bind, m)
+        d[j] = dj + attach - bind
+        de[j] = ej + bind - release
+        atp[j] = muladd(-ratio, attach, t)
+        adp[j] = muladd(ratio, release, adp[j])
+        e[j] = muladd(ratio, release - bind, m)
     end
 end
 
@@ -109,9 +130,12 @@ function step!(s::Sim)
     k = s.p.speed * s.dt
     diffuse!(s, DIFFUSION * s.dt / h^2, NUCLEOTIDE_EXCHANGE * k)
     # Membrane area over the volume of the grid cell it touches: side wall, then the two ends.
-    react!(s, k, 2RADIUS / ((2nr - 1) * h^2), nz, 0, (nr - 1) * nz, 1)
-    react!(s, k, 1 / h, nr, nz, 1 - nz, nz)
-    react!(s, k, 1 / h, nr, nz + nr, 0, nz)
+    strip(sites, z, r, ratio) =
+        react!(view(s.d, sites), view(s.de, sites), view(s.next_atp, z, r), view(s.next_adp, z, r),
+               view(s.next_e, z, r), k, k * s.p.release, ratio)
+    strip(1:nz, 1:nz, nr, 2RADIUS / ((2nr - 1) * h^2))
+    strip(nz+1:nz+nr, 1, 1:nr, 1 / h)
+    strip(nz+nr+1:nz+2nr, nz, 1:nr, 1 / h)
     s.atp, s.next_atp = s.next_atp, s.atp
     s.adp, s.next_adp = s.next_adp, s.adp
     s.e, s.next_e = s.next_e, s.e

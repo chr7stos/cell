@@ -1,0 +1,93 @@
+/// A small local web server: the page asks for frames, this advances the cell.
+namespace cell.server
+
+@derive(std.Json)
+pub struct Frame {
+    pub time: f64
+    pub nz: u64
+    pub nr: u64
+    pub params: cell.sim.Params
+    pub polarity: f64
+    /// Bulk concentrations, row by row, rounded: index = z * nr + r.
+    pub min_d: Vec<i64>
+    pub min_e: Vec<i64>
+    /// Membrane densities along the side, then the left cap, then the right cap.
+    pub wall_d: Vec<i64>
+    pub wall_e: Vec<i64>
+}
+
+@derive(Copy, std.Json)
+pub struct Advance { pub seconds: f64 }
+
+pub fn frame(s: cell.sim.Sim) -> Frame {
+    let min_d: Vec<i64> = []
+    let min_e: Vec<i64> = []
+    let wall_d: Vec<i64> = []
+    let wall_e: Vec<i64> = []
+    for i in 0..s.atp.len() {
+        min_d.push((s.atp[i] + s.adp[i]).round().to_i64())
+        min_e.push(s.e[i].round().to_i64())
+    }
+    for i in 0..s.d.len() {
+        wall_d.push((s.d[i] + s.de[i]).round().to_i64())
+        wall_e.push(s.de[i].round().to_i64())
+    }
+    Frame {
+        time: s.time(), nz: s.nz, nr: s.nr, params: s.p, polarity: s.polarity()
+        min_d, min_e, wall_d, wall_e
+    }
+}
+
+pub layer App.Lab(move page: str): http.App needs { std.tasks.Tasks } {
+    let lab: Shared<Mutex<cell.sim.Sim>> = Shared.new_mutex<cell.sim.Sim>(
+        cell.sim.Sim.new(cell.sim.Params {}, cell.sim.Grid.Fine),
+    )
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 0)?
+        b.add(.Post, "/api/reset", 1)?
+        b.add(.Post, "/api/change", 2)?
+        b.add(.Post, "/api/advance", 3)?
+        b.add(.Post, "/api/search", 4)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        try {
+            match req.route_id {
+                // A new cell with these settings.
+                1 => {
+                    let p = req.json<cell.sim.Params>()?.clamped()
+                    Shared.with_mutex(lab, { mut s =>
+                        s = cell.sim.Sim.new(p, cell.sim.Grid.Fine)
+                        http.Response.json(200, frame(s))
+                    })
+                }
+                // New reaction speeds for the cell that is already running.
+                2 => {
+                    let p = req.json<cell.sim.Params>()?.clamped()
+                    Shared.with_mutex(lab, { mut s =>
+                        s.p.release = p.release
+                        s.p.speed = p.speed
+                        http.Response.json(200, frame(s))
+                    })
+                }
+                3 => {
+                    let asked = req.json<Advance>()?.seconds
+                    let seconds = if asked.is_finite() { std.f64.clamp(asked, 0.0, 5.0) } else { 0.0 }
+                    Shared.with_mutex(lab, { mut s =>
+                        s.run(seconds)
+                        http.Response.json(200, frame(s))
+                    })
+                }
+                4 => {
+                    let p = req.json<cell.sim.Params>()?.clamped()
+                    http.Response.json(200, cell.breaker.search(p))
+                }
+                _ => http.Response.text(200, page.clone()).with_content_type("text/html; charset=utf-8")
+            }
+        } catch {
+            http.Answered { answer } => answer
+        }
+    }
+}

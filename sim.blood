@@ -1,0 +1,217 @@
+/// The Min system of E. coli: how a cell finds its own middle.
+///
+/// Model: Huang, Meir & Wingreen, PNAS 100, 12724 (2003). The cell is a cylinder that is
+/// symmetric about its long axis, so a 2D grid (length z, radius r) describes all of it.
+/// Units: micrometres, seconds, molecules.
+namespace cell.sim
+
+pub const RADIUS: f64 = 0.5
+const DIFFUSION: f64 = 2.5
+const NUCLEOTIDE_EXCHANGE: f64 = 1.0
+const ATTACH: f64 = 0.025
+const ATTACH_COOPERATIVE: f64 = 0.0015
+const MIN_E_BINDING: f64 = 0.093
+
+/// The knobs. `release` is the rate at which MinE ejects MinD from the membrane.
+/// `speed` multiplies every reaction rate, but not diffusion.
+@derive(Copy, std.Json)
+pub struct Params {
+    pub length: f64 = 4.0
+    pub min_d: f64 = 1000.0
+    pub min_e: f64 = 350.0
+    pub release: f64 = 0.7
+    pub speed: f64 = 1.0
+}
+
+/// Grid resolution: `Fine` for display and confirmation, `Coarse` for searching.
+@derive(Copy, Eq)
+pub enum Grid { Fine, Coarse }
+
+/// A patch of membrane touching one grid cell.
+@derive(Copy)
+struct Site {
+    at: u64
+    area: f64
+    /// Membrane area divided by the volume of the grid cell it touches.
+    ratio: f64
+}
+
+pub struct Sim {
+    pub p: Params
+    pub nz: u64
+    pub nr: u64
+    pub h: f64
+    pub dt: f64
+    pub steps: u64
+    /// Bulk concentrations, row by row: index = z * nr + r.
+    pub atp: Vec<f64>
+    pub adp: Vec<f64>
+    pub e: Vec<f64>
+    /// Membrane densities: nz side sites, then nr sites on each end cap.
+    pub d: Vec<f64>
+    pub de: Vec<f64>
+    sites: Vec<Site>
+    volume: Vec<f64>
+    inner: Vec<f64>
+    outer: Vec<f64>
+    next_atp: Vec<f64>
+    next_adp: Vec<f64>
+    next_e: Vec<f64>
+}
+
+/// Limits for values that arrive from outside, such as the web page.
+pub fn Params.clamped(p: Params) -> Params {
+    Params {
+        length: limit(p.length, 1.0, 12.0)
+        min_d: limit(p.min_d, 0.0, 4000.0)
+        min_e: limit(p.min_e, 0.0, 1400.0)
+        release: limit(p.release, 0.05, 2.8)
+        speed: limit(p.speed, 0.1, 4.0)
+    }
+}
+
+fn limit(x: f64, lo: f64, hi: f64) -> f64 {
+    if x.is_finite() { std.f64.clamp(x, lo, hi) } else { lo }
+}
+
+pub fn Sim.new(p: Params, grid: Grid) -> Sim {
+    let nr: u64 = if grid == Grid.Fine { 10 } else { 5 }
+    let h = RADIUS / nr.to_f64()
+    let nz = std.num.max((p.length / h).round().to_u64(), 4)
+    let n = nz * nr
+    let volume: Vec<f64> = []
+    let inner: Vec<f64> = []
+    let outer: Vec<f64> = []
+    for r in 0..nr {
+        let x = r.to_f64()
+        volume.push(std.f64.PI * (2.0 * x + 1.0) * h * h * h)
+        inner.push(x / (x + 0.5))
+        outer.push(if r + 1 < nr { (x + 1.0) / (x + 0.5) } else { 0.0 })
+    }
+    let sites: Vec<Site> = []
+    let side = 2.0 * std.f64.PI * RADIUS * h
+    for z in 0..nz {
+        sites.push(Site { at: z * nr + nr - 1, area: side, ratio: side / volume[nr - 1] })
+    }
+    for end in 0..2u64 {
+        for r in 0..nr {
+            let area = volume[r] / h
+            sites.push(Site { at: end * (nz - 1) * nr + r, area, ratio: area / volume[r] })
+        }
+    }
+    let atp: Vec<f64> = []
+    // A slight excess of MinD on the left breaks the symmetry; the pattern has to do the rest.
+    for z in 0..nz {
+        let bias = if z * 2 < nz { 1.2 } else { 0.8 }
+        for _ in 0..nr { atp.push(p.min_d * bias * 0.5) }
+    }
+    Sim {
+        p, nz, nr, h
+        dt: 0.2 * h * h / DIFFUSION
+        steps: 0
+        adp: atp.clone()
+        atp
+        e: Vec.filled(n, p.min_e)
+        d: Vec.filled(sites.len(), 0.0)
+        de: Vec.filled(sites.len(), 0.0)
+        sites, volume, inner, outer
+        next_atp: Vec.filled(n, 0.0)
+        next_adp: Vec.filled(n, 0.0)
+        next_e: Vec.filled(n, 0.0)
+    }
+}
+
+pub fn Sim.time(s: Sim) -> f64 { s.steps.to_f64() * s.dt }
+
+/// One explicit diffusion step in cylindrical coordinates with sealed walls.
+fn diffuse(src: [f64], mut dst: [f64], inner: [f64], outer: [f64], nz: u64, nr: u64, a: f64) {
+    for z in 0..nz {
+        let row = z * nr
+        let left = if z > 0 { row - nr } else { row }
+        let right = if z + 1 < nz { row + nr } else { row }
+        let here = src[row..row + nr]
+        let west = src[left..left + nr]
+        let east = src[right..right + nr]
+        // The axis and the wall are handled apart so the middle has no branches.
+        dst[row] = here[0] + a * (west[0] + east[0] - 2.0 * here[0] + outer[0] * (here[1] - here[0]))
+        for r in 1..nr - 1 {
+            let c = here[r]
+            let flow = west[r] + east[r] - 2.0 * c
+                + inner[r] * (here[r - 1] - c) + outer[r] * (here[r + 1] - c)
+            dst[row + r] = c + a * flow
+        }
+        let w = nr - 1
+        dst[row + w] = here[w] + a * (west[w] + east[w] - 2.0 * here[w] + inner[w] * (here[w - 1] - here[w]))
+    }
+}
+
+pub fn Sim.step(mut s: Sim) {
+    let a = DIFFUSION * s.dt / (s.h * s.h)
+    diffuse(s.atp, mut s.next_atp, s.inner, s.outer, s.nz, s.nr, a)
+    diffuse(s.adp, mut s.next_adp, s.inner, s.outer, s.nz, s.nr, a)
+    diffuse(s.e, mut s.next_e, s.inner, s.outer, s.nz, s.nr, a)
+    let k = s.p.speed * s.dt
+    // Reactions act on the diffused values, and no step may take more than half of what is
+    // there, so concentrations stay positive even with extreme settings.
+    for i in 0..s.atp.len() {
+        let recharged = NUCLEOTIDE_EXCHANGE * k * s.next_adp[i]
+        s.next_atp[i] += recharged
+        s.next_adp[i] -= recharged
+    }
+    for i in 0..s.sites.len() {
+        let site = s.sites[i]
+        let d = s.d[i]
+        let de = s.de[i]
+        let atp = s.next_atp[site.at]
+        let e = s.next_e[site.at]
+        let attach = std.f64.min(
+            (ATTACH + ATTACH_COOPERATIVE * (d + de)) * k * atp,
+            0.5 * atp / site.ratio,
+        )
+        let bind = std.f64.min(
+            MIN_E_BINDING * d * k * e,
+            std.f64.min(0.5 * e / site.ratio, 0.5 * d),
+        )
+        let release = s.p.release * k * de
+        s.d[i] = d + attach - bind
+        s.de[i] = de + bind - release
+        s.next_atp[site.at] -= attach * site.ratio
+        s.next_adp[site.at] += release * site.ratio
+        s.next_e[site.at] += (release - bind) * site.ratio
+    }
+    std.mem.swap(mut s.atp, mut s.next_atp)
+    std.mem.swap(mut s.adp, mut s.next_adp)
+    std.mem.swap(mut s.e, mut s.next_e)
+    s.steps += 1
+}
+
+pub fn Sim.run(mut s: Sim, seconds: f64) {
+    for _ in 0..(seconds / s.dt).round().to_u64() { s.step() }
+}
+
+/// Total MinD and MinE molecules, wherever they are. Both must never change.
+pub fn Sim.totals(s: Sim) -> (f64, f64) {
+    let d = 0.0
+    let e = 0.0
+    for i in 0..s.atp.len() {
+        let v = s.volume[i % s.nr]
+        d += (s.atp[i] + s.adp[i]) * v
+        e += s.e[i] * v
+    }
+    for i in 0..s.sites.len() {
+        d += (s.d[i] + s.de[i]) * s.sites[i].area
+        e += s.de[i] * s.sites[i].area
+    }
+    (d, e)
+}
+
+/// How lopsided the membrane MinD is: +1 all left, -1 all right.
+pub fn Sim.polarity(s: Sim) -> f64 {
+    let left = 0.0
+    let right = 0.0
+    for z in 0..s.nz {
+        let m = s.d[z] + s.de[z]
+        if z * 2 < s.nz { left += m } else { right += m }
+    }
+    (left - right) / (left + right + 0.000000001)
+}

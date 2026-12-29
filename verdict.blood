@@ -1,0 +1,99 @@
+/// Watches a cell and decides whether it can find its middle.
+namespace cell.verdict
+
+@derive(Copy, Eq, Show)
+pub enum Verdict {
+    /// Oscillates, and MinD is lowest near the middle, so the cell would divide there.
+    Healthy
+    /// The waves died out: MinD gives no signal.
+    NoWaves
+    /// MinD settled at one end and stayed.
+    Stuck
+    /// Waves exist, but MinD is not lowest near the middle. Often the dip has flattened out.
+    WrongPlace
+}
+
+pub struct Report {
+    pub verdict: Verdict
+    /// Seconds per full oscillation, or 0 when there is none.
+    pub period: f64
+    pub swing: f64
+    /// Where average membrane MinD is lowest: 0 is the left end, 1 the right.
+    pub low_point: f64
+    /// Average membrane MinD along the cell over whole cycles, as a share of its peak.
+    pub profile: Vec<f64>
+}
+
+const WARM_UP: f64 = 200.0
+/// The cell is watched in stretches of this length, up to MAX_STRETCHES while waves are slow.
+const STRETCH: f64 = 240.0
+const MAX_STRETCHES: u64 = 3
+const SAMPLE: f64 = 0.2
+/// Two full cycles: five changes of side.
+const ENOUGH_TURNS: u64 = 5
+
+pub fn examine(p: cell.sim.Params, grid: cell.sim.Grid) -> Report {
+    let s = cell.sim.Sim.new(p, grid)
+    s.run(WARM_UP)
+    let samples = (STRETCH / SAMPLE).to_u64()
+    let sum: Vec<f64> = Vec.filled(s.nz, 0.0)
+    // The sum up to the latest whole cycle. A part cycle would favour one end of the cell.
+    let whole: Vec<f64> = []
+    let swing: f64 = 0.0
+    let side: f64 = 0.0
+    let first: f64 = 0.0
+    let last: f64 = 0.0
+    let turns: u64 = 0
+    for _ in 0..MAX_STRETCHES {
+        swing = 0.0
+        for _ in 0..samples {
+            s.run(SAMPLE)
+            let q = s.polarity()
+            swing = std.f64.max(swing, q.abs())
+            let now: f64 = if q > 0.05 { 1.0 } else if q < -0.05 { -1.0 } else { side }
+            if now != side && side != 0.0 {
+                turns += 1
+                last = s.time()
+                if turns == 1 {
+                    first = last
+                    for z in 0..s.nz { sum[z] = 0.0 }
+                } else if turns % 2 == 1 {
+                    whole = sum.clone()
+                }
+            }
+            side = now
+            for z in 0..s.nz { sum[z] += s.d[z] + s.de[z] }
+        }
+        if swing < 0.1 || turns >= ENOUGH_TURNS { break }
+    }
+    if whole.len() == 0 { whole = move sum }
+    let top = whole.fold(0.0, { m, x => std.f64.max(m, x) })
+    let profile = [x / std.f64.max(top, 0.000001) for x in whole]
+    let period = if turns > 1 { 2.0 * (last - first) / (turns - 1).to_f64() } else { 0.0 }
+    let low_point = lowest(profile)
+    let verdict = if swing < 0.1 { Verdict.NoWaves }
+        else if turns < 3 { Verdict.Stuck }
+        else if (low_point - 0.5).abs() > 0.1 { Verdict.WrongPlace }
+        else { Verdict.Healthy }
+    Report { verdict, period, swing, low_point, profile }
+}
+
+/// The lowest point between the ends. The outermost 10% is skipped: caps curve away there.
+fn lowest(profile: Vec<f64>) -> f64 {
+    let n = profile.len()
+    let skip = n / 10 + 1
+    let best = skip
+    for z in skip..n - skip {
+        if profile[z] < profile[best] { best = z }
+    }
+    (best.to_f64() + 0.5) / n.to_f64()
+}
+
+pub fn Verdict.name(v: Verdict) -> str {
+    match v {
+        .Healthy => "healthy"
+        .NoWaves => "no_waves"
+        .Stuck => "stuck"
+        .WrongPlace => "wrong_place"
+    }
+}

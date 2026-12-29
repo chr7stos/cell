@@ -1,0 +1,81 @@
+namespace cell.tests
+
+fn outcome(p: cell.sim.Params) -> cell.verdict.Report {
+    cell.verdict.examine(p, cell.sim.Grid.Coarse)
+}
+
+fn close(a: f64, b: f64, tolerance: f64) -> bool { (a / b - 1.0).abs() < tolerance }
+
+// The paper reports a period of about 40 s. An independent C version of this model gives 35.8 s.
+test "a normal cell oscillates and finds its middle" {
+    let r = cell.verdict.examine(cell.sim.Params {}, cell.sim.Grid.Fine)
+    assert r.verdict == cell.verdict.Verdict.Healthy
+    assert close(r.period, 35.8, 0.02)
+}
+
+test "the coarse grid agrees with the fine one" {
+    let r = outcome(cell.sim.Params {})
+    assert r.verdict == cell.verdict.Verdict.Healthy
+    assert close(r.period, 35.8, 0.03)
+}
+
+test "without MinE there are no waves" {
+    let r = outcome(cell.sim.Params { min_e: 0.0 })
+    assert r.verdict != cell.verdict.Verdict.Healthy
+    assert r.period == 0.0
+}
+
+test "a cell that is too short has no waves" {
+    assert outcome(cell.sim.Params { length: 2.0 }).verdict == cell.verdict.Verdict.NoWaves
+}
+
+test "a cell that is too long marks the wrong place" {
+    assert outcome(cell.sim.Params { length: 8.0 }).verdict == cell.verdict.Verdict.WrongPlace
+}
+
+// Every corner of the allowed settings, at the largest time step.
+test "proteins are never created, lost or negative" (seed: u64) {
+    for extra in 0..4u64 {
+        let bits = seed * 4 + extra
+        let p = cell.sim.Params {
+            length: if bits & 1 == 0 { 1.0 } else { 12.0 }
+            min_d: if bits & 2 == 0 { 50.0 } else { 4000.0 }
+            min_e: if bits & 4 == 0 { 20.0 } else { 1400.0 }
+            release: if bits & 8 == 0 { 0.05 } else { 2.8 }
+            speed: if bits & 16 == 0 { 0.1 } else { 4.0 }
+        }
+        let s = cell.sim.Sim.new(p, cell.sim.Grid.Coarse)
+        let before = s.totals()
+        s.run(20.0)
+        let after = s.totals()
+        assert close(after.0, before.0, 0.000000001)
+        assert close(after.1, before.1, 0.000000001)
+        for x in s.atp { assert x >= 0.0 }
+        for x in s.adp { assert x >= 0.0 }
+        for x in s.e { assert x >= 0.0 }
+        for x in s.d { assert x >= 0.0 }
+        for x in s.de { assert x >= 0.0 }
+    }
+}
+
+@timeout(ms: 120000)
+test "the search finds breaks that really flip the outcome" {
+    provide { std.tasks.PoolTasks } {
+        let r = cell.breaker.search(cell.sim.Params {})
+        assert r.was_healthy
+        assert r.findings.len() > 0
+        for f in r.findings {
+            assert !f.confirmed || f.outcome != "healthy"
+        }
+        assert r.findings[0].confirmed
+    }
+}
+
+test "the web API starts, advances and refuses nonsense" {
+    provide { std.tasks.PoolTasks, cell.server.App.Lab("<html>"), http.Call.Loopback } {
+        assert http.call(.Get, "/").status == 200
+        let ok = http.call(.Post, "/api/advance", "content-type: application/json\r\n", "{\"seconds\": 1.0}")
+        assert ok.status == 200
+        assert http.call(.Post, "/api/advance").status >= 400
+    }
+}

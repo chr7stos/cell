@@ -1,0 +1,13 @@
+namespace cell
+
+const PORT: u16 = 8137
+
+pub fn main() fails { std.sys.IoError, std.Malformed, http.RouteConflict } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let page = std.sys.Fs.read_text("web/index.html")?
+        provide { cell.server.App.Lab(move page) } {
+            std.sys.Stdio.eprintln("The cell is alive at http://localhost:$PORT  (Ctrl-C to stop)")
+            http.serve(PORT)?
+        }
+    }
+}

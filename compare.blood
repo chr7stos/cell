@@ -1,0 +1,19 @@
+/// Reads cells from the command line and prints one result per line, for julia/compare.jl.
+/// Each argument is length,min_d,min_e,release,speed.
+namespace cell.compare
+
+pub fn main() fails { std.sys.IoError, std.Malformed, std.NotFound } {
+    provide { std.sys.Host } {
+        for arg in std.os.args() {
+            let v: Vec<f64> = []
+            for part in arg.split(",") { v.push(std.num.parse_f64(part)?) }
+            let p = cell.sim.Params {
+                length: v.get(0)?, min_d: v.get(1)?, min_e: v.get(2)?, release: v.get(3)?, speed: v.get(4)?
+            }
+            let start = std.perf.now_ns()
+            let r = cell.verdict.examine(p, cell.sim.Grid.Fine)
+            let ms = (std.perf.now_ns() - start) / 1_000_000
+            std.sys.Stdio.write_out("${r.verdict.name()},${r.period},${r.swing},${r.low_point},$ms\n")?
+        }
+    }
+}

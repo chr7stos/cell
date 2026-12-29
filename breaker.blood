@@ -1,0 +1,144 @@
+/// Finds the smallest single change that breaks a healthy cell, or repairs a broken one.
+///
+/// Each knob is turned up and down in steps until the outcome flips, then the tipping point is
+/// narrowed by bisection. This runs on the coarse grid; the fine grid then has to agree.
+namespace cell.breaker
+
+@derive(Copy, Eq)
+pub enum Knob { Length, MinD, MinE, Release, Speed }
+
+@derive(Copy)
+struct Probe { base: cell.sim.Params, knob: Knob, up: bool, healthy: bool }
+
+@derive(std.Json)
+pub struct Finding {
+    pub knob: str
+    /// The value is multiplied by this. 0.8 means 20% less.
+    pub factor: f64
+    pub params: cell.sim.Params
+    pub outcome: str
+    /// The fine grid flips at this point too.
+    pub confirmed: bool
+}
+
+@derive(std.Json)
+pub struct Search {
+    pub was_healthy: bool
+    pub outcome: str
+    /// Smallest change first.
+    pub findings: Vec<Finding>
+}
+
+/// Knobs are turned by at most 4x either way, in steps of 2^(1/4).
+const STEPS: u64 = 8
+const STEP: f64 = 0.25
+const BISECTIONS: u64 = 3
+
+pub fn Knob.name(k: Knob) -> str {
+    match k {
+        .Length => "length"
+        .MinD => "min_d"
+        .MinE => "min_e"
+        .Release => "release"
+        .Speed => "speed"
+    }
+}
+
+pub fn Knob.turn(k: Knob, p: cell.sim.Params, factor: f64) -> cell.sim.Params {
+    let turned = match k {
+        .Length => cell.sim.Params { length: p.length * factor, ..p }
+        .MinD => cell.sim.Params { min_d: p.min_d * factor, ..p }
+        .MinE => cell.sim.Params { min_e: p.min_e * factor, ..p }
+        .Release => cell.sim.Params { release: p.release * factor, ..p }
+        .Speed => cell.sim.Params { speed: p.speed * factor, ..p }
+    }
+    turned.clamped()
+}
+
+fn healthy(p: cell.sim.Params, grid: cell.sim.Grid) -> bool {
+    cell.verdict.examine(p, grid).verdict == cell.verdict.Verdict.Healthy
+}
+
+/// Did turning the knob by 2^octaves flip the outcome?
+fn flips(probe: Probe, octaves: f64) -> bool {
+    let signed = if probe.up { octaves } else { -octaves }
+    let p = probe.knob.turn(probe.base, std.f64.exp2(signed))
+    healthy(p, cell.sim.Grid.Coarse) != probe.healthy
+}
+
+/// Narrows a flip that happened within the last step before `flipped`.
+fn tipping_point(probe: Probe, last: f64) -> f64 {
+    let flipped = last
+    let safe = last - STEP
+    for _ in 0..BISECTIONS {
+        let mid = (safe + flipped) * 0.5
+        if flips(probe, mid) { flipped = mid } else { safe = mid }
+    }
+    std.f64.exp2(if probe.up { flipped } else { -flipped })
+}
+
+/// The same change taken 0.1 octaves (7%) further.
+fn past(factor: f64) -> f64 {
+    if factor > 1.0 { factor * std.f64.exp2(0.1) } else { factor * std.f64.exp2(-0.1) }
+}
+
+/// Orders changes by size: halving counts the same as doubling.
+fn by_size(a: f64, b: f64) -> Ordering {
+    let x = a.log2().abs()
+    let y = b.log2().abs()
+    if x < y { .Less } else if x > y { .Greater } else { .Equal }
+}
+
+pub fn search(base: cell.sim.Params) -> Search needs { std.tasks.Tasks } {
+    let looks_healthy = healthy(base, cell.sim.Grid.Coarse)
+    let probes: Vec<Probe> = []
+    for knob in [Knob.Length, Knob.MinD, Knob.MinE, Knob.Release, Knob.Speed] {
+        for up in [false, true] { probes.push(Probe { base, knob, up, healthy: looks_healthy }) }
+    }
+    // Every step of every knob runs at once; the first flip along each knob is what counts.
+    let trials: Vec<(Probe, f64)> = []
+    for probe in probes {
+        for i in 1..=STEPS { trials.push((probe, i.to_f64() * STEP)) }
+    }
+    let flipped = std.tasks.par_map_dynamic(trials, 1, { t => flips(t.0, t.1) })
+    let edges: Vec<(Probe, f64)> = []
+    for k in 0..probes.len() {
+        for i in 0..STEPS {
+            if flipped[k * STEPS + i] {
+                edges.push(trials[k * STEPS + i])
+                break
+            }
+        }
+    }
+    let factors = std.tasks.par_map_dynamic(edges, 1, { t => tipping_point(t.0, t.1) })
+    let hits: Vec<(Knob, f64)> = []
+    for i in 0..edges.len() { hits.push((edges[i].0.knob, factors[i])) }
+    hits.sort_by({ a, b => by_size(a.1, b.1) })
+    // A tipping point is a coin toss between the two grids, so the fine grid also gets to try
+    // slightly past it. The unchanged cell goes last and is judged in the same batch.
+    let settings: Vec<cell.sim.Params> = []
+    for h in hits {
+        settings.push(h.0.turn(base, h.1))
+        settings.push(h.0.turn(base, past(h.1)))
+    }
+    settings.push(base)
+    let outcomes = std.tasks.par_map_dynamic(settings, 1, { p =>
+        cell.verdict.examine(p, cell.sim.Grid.Fine).verdict
+    })
+    let start = outcomes[hits.len() * 2]
+    let was_healthy = start == cell.verdict.Verdict.Healthy
+    let findings: Vec<Finding> = []
+    for i in 0..hits.len() {
+        let exact = (outcomes[i * 2] == cell.verdict.Verdict.Healthy) != was_healthy
+        let at = if exact { i * 2 } else { i * 2 + 1 }
+        findings.push(Finding {
+            knob: hits[i].0.name()
+            factor: if exact { hits[i].1 } else { past(hits[i].1) }
+            params: settings[at]
+            outcome: outcomes[at].name()
+            confirmed: (outcomes[at] == cell.verdict.Verdict.Healthy) != was_healthy
+        })
+    }
+    findings.sort_by({ a, b => by_size(a.factor, b.factor) })
+    Search { was_healthy, outcome: start.name(), findings }
+}

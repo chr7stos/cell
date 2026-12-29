@@ -47,3 +47,7 @@ Huang, Meir & Wingreen, *PNAS* 100, 12724 (2003), with their rate constants. The
 - "Finds its middle" is this project's own rule: waves persist, and membrane MinD averaged over whole
   cycles is lowest within 10% of the centre.
 - Tipping points describe this model. They are not measurements of real bacteria.
+
+## License
+
+[MIT](LICENSE)

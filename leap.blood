@@ -1,0 +1,728 @@
+/// Many time steps at once, landing where the single steps would.
+///
+/// Inside the cell everything is linear: proteins only spread, and MinD-ADP recharges at a fixed rate.
+/// Only the membrane is not. So the inside is kept as diffusion modes, each of which just shrinks by a
+/// fixed factor per step. Over m steps the factor is its m-th power, and what the membrane adds on the
+/// way is a weighted sum. The membrane changes slowly, so a curve through three past moments predicts it.
+///
+/// Every leap is checked: the membrane is looked at again where it lands. A small difference is
+/// corrected. A large one means the leap was too long, so it is undone and a shorter one is used.
+/// A leap of one step needs no prediction: it is `Sim.step`, only written in modes.
+namespace cell.leap
+
+/// Leap lengths, longest first.
+const LENGTHS: [u64; 12] = [500, 250, 200, 125, 100, 50, 40, 20, 10, 5, 2, 1]
+const SHORTEST: u64 = 11
+/// Largest correction to a membrane density a leap may need, as a share of the density there plus
+/// USUAL_DENSITY (molecules per square micrometre).
+const TOLERANCE: f64 = 0.000001
+const USUAL_DENSITY: f64 = 100.0
+/// Leaps of one length before a longer one is tried.
+const PATIENCE: u64 = 8
+/// If even a leap this short fails, single steps on the grid are cheaper.
+const TOO_SHORT: u64 = 20
+/// Times the membrane is looked at per leap.
+const PASSES: u64 = 2
+
+/// What the membrane takes and gives in one step, per site.
+struct Flux { attach: Vec<f64>, bind: Vec<f64>, release: Vec<f64> }
+
+/// All MinD (with ATP or ADP), MinD-ADP and MinE as modes: index = radial mode * nz + mode along the cell.
+struct Modes { total: Vec<f64>, adp: Vec<f64>, e: Vec<f64> }
+
+/// What the membrane did at one moment, per site and as modes.
+struct Moment { flux: Flux, modes: Modes }
+
+/// What a mode, and a push on it that grows like (step / m)^0, ^1, ^2 or ^3, come to after m steps.
+/// `plain` is the same for something that does not shrink, such as the membrane.
+struct Sums { all: Vec<f64>, p0: Vec<f64>, p1: Vec<f64>, p2: Vec<f64>, p3: Vec<f64>, plain: [f64; 4] }
+
+/// The numbers the membrane reactions need, per step. `wall` and `cap` are patch area over cell volume.
+@derive(Copy, Eq)
+pub struct Rates {
+    pub attach: f64
+    pub cooperative: f64
+    pub bind: f64
+    pub release: f64
+    /// The share of MinD-ADP that picks up ATP.
+    pub recharge: f64
+    pub wall: f64
+    pub cap: f64
+}
+
+/// The diffusion modes of a cell of this size. Modes along the cell are symmetric about its middle
+/// or change sign there. The symmetric ones come first, `even` of them, and half a cell is enough
+/// to describe each. That halves the work.
+struct Shape {
+    nz: u64
+    nr: u64
+    even: u64
+    /// Half cell values: `sym[mode * even + z]` and `anti[mode * even + z]`, then the same turned.
+    sym: Vec<f64>
+    anti: Vec<f64>
+    sym_t: Vec<f64>
+    anti_t: Vec<f64>
+    /// Every mode at the left end. At the right end the second half has the opposite sign.
+    west: Vec<f64>
+    /// `radial[r * nr + mode]`, and its inverse `radial_inv[mode * nr + r]`.
+    radial: Vec<f64>
+    radial_inv: Vec<f64>
+    /// What one step of spreading leaves of each mode.
+    shrink: Vec<f64>
+    /// The radial mode that is the same in every ring.
+    flat: u64
+}
+
+struct Scratch {
+    row: Vec<f64>, side: Vec<f64>, half: Vec<f64>, half2: Vec<f64>
+    modes: Vec<f64>, near_atp: Vec<f64>, near_e: Vec<f64>
+}
+
+pub struct Leap {
+    shape: Shape
+    rates: Rates
+    /// Per leap length: for the total and MinE, and for MinD-ADP, which also recharges.
+    sums: Vec<Sums>
+    sums_adp: Vec<Sums>
+    /// Which of LENGTHS to use, and for how many leaps it has been.
+    choice: u64
+    calm: u64
+    patience: u64
+    /// The inside of the cell.
+    u: Modes
+    next: Modes
+    d_next: Vec<f64>
+    de_next: Vec<f64>
+    /// The membrane now and at the start of the last two leaps, which were this many steps ago.
+    now: Moment
+    one_ago: Moment
+    two_ago: Moment
+    ago: (f64, f64)
+    landed: Moment
+    off: Moment
+    scratch: Scratch
+}
+
+fn zeros(n: u64) -> Vec<f64> { Vec.filled(n, 0.0) }
+fn no_modes(n: u64) -> Modes { Modes { total: zeros(n), adp: zeros(n), e: zeros(n) } }
+fn no_moment(sites: u64, n: u64) -> Moment {
+    Moment { flux: Flux { attach: zeros(sites), bind: zeros(sites), release: zeros(sites) }, modes: no_modes(n) }
+}
+
+/// `a` is the diffusion number: diffusion constant * time step / grid spacing squared.
+pub fn Leap.new(nz: u64, nr: u64, a: f64, rates: Rates, atp: [f64], adp: [f64], e: [f64], d: [f64], de: [f64]) -> Leap {
+    let n = nz * nr
+    let sites = nz + 2 * nr
+    let l = Leap {
+        shape: Shape.new(nz, nr, a)
+        rates
+        sums: [], sums_adp: []
+        choice: SHORTEST, calm: 0, patience: PATIENCE
+        u: no_modes(n), next: no_modes(n)
+        d_next: zeros(sites), de_next: zeros(sites)
+        now: no_moment(sites, n), one_ago: no_moment(sites, n), two_ago: no_moment(sites, n)
+        ago: (1.0, 2.0)
+        landed: no_moment(sites, n), off: no_moment(sites, n)
+        scratch: Scratch {
+            row: zeros(nz), side: zeros(nz), half: zeros(nz - nz / 2), half2: zeros(nz - nz / 2)
+            modes: zeros(n), near_atp: zeros(sites), near_e: zeros(sites)
+        }
+    }
+    for m in LENGTHS { l.sums.push(Sums.new(l.shape.shrink, 1.0, m)) }
+    l.load(atp, adp, e)
+    l.set_rates(rates, d, de)
+    l
+}
+
+/// Takes over from the grid.
+pub fn Leap.load(mut l: Leap, atp: [f64], adp: [f64], e: [f64]) {
+    for i in 0..atp.len() { l.scratch.modes[i] = atp[i] + adp[i] }
+    l.shape.to_modes(l.scratch.modes, mut l.scratch.row, mut l.scratch.half, mut l.scratch.half2, mut l.u.total)
+    l.shape.to_modes(adp, mut l.scratch.row, mut l.scratch.half, mut l.scratch.half2, mut l.u.adp)
+    l.shape.to_modes(e, mut l.scratch.row, mut l.scratch.half, mut l.scratch.half2, mut l.u.e)
+}
+
+fn Shape.new(nz: u64, nr: u64, a: f64) -> Shape {
+    let even = nz - nz / 2
+    let sym = zeros(even * even)
+    let anti = zeros((nz - even) * even)
+    let sym_t = zeros(even * even)
+    let anti_t = zeros(even * (nz - even))
+    let west = zeros(nz)
+    let count = nz.to_f64()
+    let bend = zeros(nz)
+    for i in 0..nz {
+        let odd = i >= even
+        let wave = (if odd { 2 * (i - even) + 1 } else { 2 * i }).to_f64()
+        let scale = std.f64.sqrt((if i == 0 { 1.0 } else { 2.0 }) / count)
+        bend[i] = 2.0 * std.f64.cos(std.f64.PI * wave / count) - 2.0
+        for z in 0..even {
+            let v = scale * std.f64.cos(std.f64.PI * wave * (z.to_f64() + 0.5) / count)
+            if odd {
+                anti[(i - even) * even + z] = v
+                anti_t[z * (nz - even) + i - even] = v
+            } else {
+                sym[i * even + z] = v
+                sym_t[z * even + i] = v
+            }
+            if z == 0 { west[i] = v }
+        }
+    }
+    // Weighting each ring by the root of its volume makes the exchange between rings symmetric.
+    let rings = zeros(nr * nr)
+    for r in 0..nr - 1 {
+        let x = r.to_f64()
+        let link = 2.0 * (x + 1.0) / std.f64.sqrt((2.0 * x + 1.0) * (2.0 * x + 3.0))
+        rings[r * nr + r + 1] = link
+        rings[(r + 1) * nr + r] = link
+        rings[r * nr + r] -= (x + 1.0) / (x + 0.5)
+        rings[(r + 1) * nr + r + 1] -= (x + 1.0) / (x + 1.5)
+    }
+    let vectors = eigen(mut rings, nr)
+    let radial = zeros(nr * nr)
+    let radial_inv = zeros(nr * nr)
+    for r in 0..nr {
+        let root = std.f64.sqrt(2.0 * r.to_f64() + 1.0)
+        for m in 0..nr {
+            radial[r * nr + m] = vectors[r * nr + m] / root
+            radial_inv[m * nr + r] = vectors[r * nr + m] * root
+        }
+    }
+    let shrink = zeros(nz * nr)
+    let flat: u64 = 0
+    for m in 0..nr {
+        let value = rings[m * nr + m]
+        // The uniform mode holds the total amount. It must not shrink at all, not even by rounding.
+        let loss = if value.abs() < 1e-12 { 0.0 } else { value }
+        if loss == 0.0 { flat = m }
+        for i in 0..nz { shrink[m * nz + i] = 1.0 + a * (bend[i] + loss) }
+    }
+    Shape { nz, nr, even, sym, anti, sym_t, anti_t, west, radial, radial_inv, shrink, flat }
+}
+
+fn Sums.new(shrink: [f64], keep: f64, m: u64) -> Sums {
+    let n = shrink.len()
+    let s = Sums { all: Vec.filled(n, 1.0), p0: zeros(n), p1: zeros(n), p2: zeros(n), p3: zeros(n), plain: [0.0, 0.0, 0.0, 0.0] }
+    for step in 0..m {
+        let x = step.to_f64() / m.to_f64()
+        advance(mut s.all, shrink, keep, 0.0)
+        advance(mut s.p0, shrink, keep, 1.0)
+        advance(mut s.p1, shrink, keep, x)
+        advance(mut s.p2, shrink, keep, x * x)
+        advance(mut s.p3, shrink, keep, x * x * x)
+        s.plain = [s.plain[0] + 1.0, s.plain[1] + x, s.plain[2] + x * x, s.plain[3] + x * x * x]
+    }
+    s
+}
+
+fn advance(mut w: [f64], shrink: [f64], keep: f64, add: f64) {
+    assert shrink.len() == w.len()
+    for i in 0..w.len() { w[i] = std.f64.fma(w[i], shrink[i] * keep, add) }
+}
+
+/// Eigenvectors of a small symmetric matrix by Jacobi rotations. Leaves the eigenvalues on the diagonal.
+fn eigen(mut m: [f64], n: u64) -> Vec<f64> {
+    let v = zeros(n * n)
+    for i in 0..n { v[i * n + i] = 1.0 }
+    for _ in 0..30u64 {
+        for p in 0..n - 1 {
+            for q in p + 1..n {
+                let off = m[p * n + q]
+                if off.abs() < 1e-300 { continue }
+                let theta = (m[q * n + q] - m[p * n + p]) / (2.0 * off)
+                let sign = if theta < 0.0 { -1.0 } else { 1.0 }
+                let t = sign / (theta.abs() + std.f64.sqrt(theta * theta + 1.0))
+                let c = 1.0 / std.f64.sqrt(t * t + 1.0)
+                let s = t * c
+                for i in 0..n {
+                    let (x, y) = (m[i * n + p], m[i * n + q])
+                    m[i * n + p] = c * x - s * y
+                    m[i * n + q] = s * x + c * y
+                }
+                for i in 0..n {
+                    let (x, y) = (m[p * n + i], m[q * n + i])
+                    m[p * n + i] = c * x - s * y
+                    m[q * n + i] = s * x + c * y
+                }
+                for i in 0..n {
+                    let (x, y) = (v[i * n + p], v[i * n + q])
+                    v[i * n + p] = c * x - s * y
+                    v[i * n + q] = s * x + c * y
+                }
+            }
+        }
+    }
+    v
+}
+
+/// out += Σ x[j] * columns[j], where column j is `columns[j * n..(j + 1) * n]`.
+fn add_columns(mut out: [f64], columns: [f64], x: [f64]) {
+    let n = out.len()
+    let four = x.len() / 4
+    for b in 0..four {
+        let j = b * 4
+        let at = j * n
+        add_four(mut out, columns[at..at + n], columns[at + n..at + 2 * n], columns[at + 2 * n..at + 3 * n],
+            columns[at + 3 * n..at + 4 * n], x[j], x[j + 1], x[j + 2], x[j + 3])
+    }
+    for j in four * 4..x.len() { add_one(mut out, columns[j * n..j * n + n], x[j]) }
+}
+
+fn add_four(mut out: [f64], c0: [f64], c1: [f64], c2: [f64], c3: [f64], x0: f64, x1: f64, x2: f64, x3: f64) {
+    let n = out.len()
+    assert c0.len() == n && c1.len() == n && c2.len() == n && c3.len() == n
+    for i in 0..n {
+        out[i] = std.f64.fma(x0, c0[i], std.f64.fma(x1, c1[i], std.f64.fma(x2, c2[i], std.f64.fma(x3, c3[i], out[i]))))
+    }
+}
+
+fn add_one(mut out: [f64], c: [f64], x: f64) {
+    assert c.len() == out.len()
+    for i in 0..out.len() { out[i] = std.f64.fma(x, c[i], out[i]) }
+}
+
+fn clear(mut out: [f64]) { for i in 0..out.len() { out[i] = 0.0 } }
+
+fn dot(a: [f64], b: [f64]) -> f64 {
+    let n = a.len()
+    assert b.len() == n
+    let sum = std.simd.f64x4.splat(0.0)
+    let four = n / 4
+    for i in 0..four {
+        sum = std.simd.f64x4.fma(std.simd.f64x4.load_slice(a, i * 4), std.simd.f64x4.load_slice(b, i * 4), sum)
+    }
+    let total = std.simd.f64x4.reduce_add(sum)
+    for i in four * 4..n { total += a[i] * b[i] }
+    total
+}
+
+/// Modes along the cell to values along the cell.
+@inline(always)
+fn Shape.wave(s: Shape, modes: [f64], mut half: [f64], mut half2: [f64], mut out: [f64]) {
+    let (nz, even) = (s.nz, s.even)
+    clear(mut half)
+    clear(mut half2)
+    add_columns(mut half, s.sym, modes[0..even])
+    add_columns(mut half2, s.anti, modes[even..nz])
+    unfold(mut out, half, half2)
+}
+
+fn unfold(mut out: [f64], a: [f64], b: [f64]) {
+    let n = a.len()
+    let nz = out.len()
+    assert b.len() == n && n <= nz && nz < 1000000
+    // In a cell with an odd number of slices the middle is written twice. There `b` is 0.
+    for z in 0..n { out[nz - 1 - z] = a[z] - b[z] }
+    for z in 0..n { out[z] = a[z] + b[z] }
+}
+
+/// Values along the cell to modes along the cell.
+@inline(always)
+fn Shape.unwave(s: Shape, values: [f64], mut half: [f64], mut half2: [f64], mut out: [f64]) {
+    let (nz, even) = (s.nz, s.even)
+    fold(mut half, mut half2, values)
+    clear(mut out)
+    add_columns(mut out[0..even], s.sym_t, half)
+    add_columns(mut out[even..nz], s.anti_t, half2)
+}
+
+fn fold(mut a: [f64], mut b: [f64], values: [f64]) {
+    let n = a.len()
+    let nz = values.len()
+    assert b.len() == n && n <= nz && nz < 1000000
+    for z in 0..n {
+        a[z] = values[z] + values[nz - 1 - z]
+        b[z] = values[z] - values[nz - 1 - z]
+    }
+    if nz % 2 == 1 { a[n - 1] = values[n - 1] }
+}
+
+/// Turns grid values into modes.
+fn Shape.to_modes(s: Shape, grid: [f64], mut row: [f64], mut half: [f64], mut half2: [f64], mut out: [f64]) {
+    let (nz, nr) = (s.nz, s.nr)
+    clear(mut out)
+    for r in 0..nr {
+        s.unwave(grid[r * nz..r * nz + nz], mut half, mut half2, mut row)
+        for m in 0..nr { add_one(mut out[m * nz..m * nz + nz], row, s.radial_inv[m * nr + r]) }
+    }
+}
+
+/// Turns modes back into grid values.
+fn Shape.to_grid(s: Shape, modes: [f64], mut row: [f64], mut half: [f64], mut half2: [f64], mut out: [f64]) {
+    let (nz, nr) = (s.nz, s.nr)
+    for r in 0..nr {
+        clear(mut row)
+        add_columns(mut row, modes, s.radial[r * nr..r * nr + nr])
+        s.wave(row, mut half, mut half2, mut out[r * nz..r * nz + nz])
+    }
+}
+
+/// Uses new reaction rates from now on.
+pub fn Leap.set_rates(mut l: Leap, rates: Rates, d: [f64], de: [f64]) {
+    l.rates = rates
+    l.sums_adp = []
+    for m in LENGTHS { l.sums_adp.push(Sums.new(l.shape.shrink, 1.0 - rates.recharge, m)) }
+    l.start(d, de)
+}
+
+/// Forgets the membrane's past. Two leaps of 1 build a new one.
+pub fn Leap.start(mut l: Leap, d: [f64], de: [f64]) {
+    l.choice = SHORTEST
+    l.calm = PATIENCE - 2
+    l.patience = PATIENCE
+    let _ = look(l.shape, l.rates, l.u, d, de, mut l.scratch, mut l.now.flux)
+    spread_flux(l.shape, l.rates, l.now.flux, mut l.scratch, mut l.now.modes)
+}
+
+pub fn Leap.same_rates(l: Leap, rates: Rates) -> bool { l.rates == rates }
+
+/// Writes the concentrations back to the grid.
+pub fn Leap.save(mut l: Leap, mut atp: [f64], mut adp: [f64], mut e: [f64]) {
+    l.shape.to_grid(l.u.total, mut l.scratch.row, mut l.scratch.half, mut l.scratch.half2, mut atp)
+    l.shape.to_grid(l.u.adp, mut l.scratch.row, mut l.scratch.half, mut l.scratch.half2, mut adp)
+    l.shape.to_grid(l.u.e, mut l.scratch.row, mut l.scratch.half, mut l.scratch.half2, mut e)
+    for i in 0..atp.len() { atp[i] -= adp[i] }
+}
+
+/// Moves up to `steps` time steps ahead and returns how many are left. Stops early when the membrane
+/// changes too fast for leaps. `d` and `de` are the membrane densities.
+pub fn Leap.run(mut l: Leap, mut d: Vec<f64>, mut de: Vec<f64>, steps: u64) -> u64 {
+    let left = steps
+    while left > 0 {
+        let c = l.choice
+        while LENGTHS[c] > left { c += 1 }
+        let off = l.leap(mut d, mut de, c)
+        if off < TOLERANCE || c == SHORTEST {
+            left -= LENGTHS[c]
+            if c == l.choice { l.calm += 1 }
+            if l.calm >= l.patience && l.choice > 0 {
+                // The correction grows with about the fourth power of the length.
+                let ratio = LENGTHS[l.choice - 1].to_f64() / LENGTHS[l.choice].to_f64()
+                if off * ratio * ratio * ratio * ratio < TOLERANCE {
+                    l.choice -= 1
+                    l.calm = 0
+                }
+            }
+        } else {
+            if LENGTHS[c] <= TOO_SHORT { return left }
+            // Be slower to try this length again.
+            if l.calm < PATIENCE { l.patience = std.num.min(l.patience * 2, 1024) }
+            l.choice = c + 1
+            l.calm = 0
+        }
+    }
+    0
+}
+
+/// Tries a leap of `LENGTHS[c]` steps and returns the largest correction it needed. At TOLERANCE or
+/// more, nothing has changed.
+fn Leap.leap(mut l: Leap, mut d: Vec<f64>, mut de: Vec<f64>, c: u64) -> f64 {
+    let m = LENGTHS[c].to_f64()
+    // The curve through the past moments, at 0, -p and -q leaps of this length, as polynomials.
+    let (p, q) = (l.ago.0 / m, l.ago.1 / m)
+    let now: [f64; 3] = [1.0, (p + q) / (p * q), 1.0 / (p * q)]
+    let one: [f64; 3] = [0.0, -q / (p * (q - p)), -1.0 / (p * (q - p))]
+    let two: [f64; 3] = [0.0, p / (q * (q - p)), 1.0 / (q * (q - p))]
+    // Zero at all three, and 1 where the leap lands.
+    let top = (1.0 + p) * (1.0 + q)
+    let fix: [f64; 3] = [p * q / top, (p + q) / top, 1.0 / top]
+    let past = Curve { now, one, two, fix }
+
+    predict(mut l.next.total, l.u.total, l.now.modes.total, l.one_ago.modes.total, l.two_ago.modes.total, l.sums[c], past)
+    predict(mut l.next.adp, l.u.adp, l.now.modes.adp, l.one_ago.modes.adp, l.two_ago.modes.adp, l.sums_adp[c], past)
+    predict(mut l.next.e, l.u.e, l.now.modes.e, l.one_ago.modes.e, l.two_ago.modes.e, l.sums[c], past)
+    let plain = l.sums[c].plain
+    let w = [dot3(now, plain), dot3(one, plain), dot3(two, plain)]
+    let w_fix = fix[0] * plain[1] + fix[1] * plain[2] + fix[2] * plain[3]
+    let n = d.len()
+    predict_sites(mut l.d_next[0..n], d, l.now.flux.attach, l.one_ago.flux.attach, l.two_ago.flux.attach,
+        l.now.flux.bind, l.one_ago.flux.bind, l.two_ago.flux.bind, w[0], w[1], w[2])
+    predict_sites(mut l.de_next[0..n], de, l.now.flux.bind, l.one_ago.flux.bind, l.two_ago.flux.bind,
+        l.now.flux.release, l.one_ago.flux.release, l.two_ago.flux.release, w[0], w[1], w[2])
+
+    if c == SHORTEST {
+        std.mem.swap(mut l.u, mut l.next)
+        std.mem.swap(mut d, mut l.d_next)
+        std.mem.swap(mut de, mut l.de_next)
+        let _ = look(l.shape, l.rates, l.u, d, de, mut l.scratch, mut l.landed.flux)
+        spread_flux(l.shape, l.rates, l.landed.flux, mut l.scratch, mut l.landed.modes)
+        l.arrive(m)
+        return 0.0
+    }
+
+    // Start from what the curve expects the membrane to do there, and correct that by looking.
+    let end: [f64; 3] = [now[0] + now[1] + now[2], one[1] + one[2], two[1] + two[2]]
+    blend(mut l.landed.flux.attach, l.now.flux.attach, l.one_ago.flux.attach, l.two_ago.flux.attach, end)
+    blend(mut l.landed.flux.bind, l.now.flux.bind, l.one_ago.flux.bind, l.two_ago.flux.bind, end)
+    blend(mut l.landed.flux.release, l.now.flux.release, l.one_ago.flux.release, l.two_ago.flux.release, end)
+    blend(mut l.landed.modes.total, l.now.modes.total, l.one_ago.modes.total, l.two_ago.modes.total, end)
+    blend(mut l.landed.modes.adp, l.now.modes.adp, l.one_ago.modes.adp, l.two_ago.modes.adp, end)
+    blend(mut l.landed.modes.e, l.now.modes.e, l.one_ago.modes.e, l.two_ago.modes.e, end)
+    let nz = l.shape.nz
+    let (wall, cap) = answer(l.shape, l.rates, l.sums[c], past)
+    let worst = 0.0
+    for pass in 0..PASSES {
+        if look(l.shape, l.rates, l.next, l.d_next, l.de_next, mut l.scratch, mut l.off.flux) { return TOLERANCE }
+        subtract(mut l.off.flux.attach, l.landed.flux.attach)
+        subtract(mut l.off.flux.bind, l.landed.flux.bind)
+        subtract(mut l.off.flux.release, l.landed.flux.release)
+        settle(mut l.off.flux.attach[0..nz], mut l.off.flux.bind[0..nz], mut l.off.flux.release[0..nz],
+            l.scratch.near_atp[0..nz], l.scratch.near_e[0..nz], l.d_next[0..nz], l.de_next[0..nz], l.rates, w_fix, wall)
+        settle(mut l.off.flux.attach[nz..n], mut l.off.flux.bind[nz..n], mut l.off.flux.release[nz..n],
+            l.scratch.near_atp[nz..n], l.scratch.near_e[nz..n], l.d_next[nz..n], l.de_next[nz..n], l.rates, w_fix, cap)
+        for i in 0..n {
+            let on_d = w_fix * (l.off.flux.attach[i] - l.off.flux.bind[i])
+            let on_de = w_fix * (l.off.flux.bind[i] - l.off.flux.release[i])
+            l.d_next[i] += on_d
+            l.de_next[i] += on_de
+            l.landed.flux.attach[i] += l.off.flux.attach[i]
+            l.landed.flux.bind[i] += l.off.flux.bind[i]
+            l.landed.flux.release[i] += l.off.flux.release[i]
+            // Written so that NaN counts as a large correction too.
+            let size = USUAL_DENSITY + l.d_next[i].abs() + l.de_next[i].abs()
+            if !(on_d.abs() <= worst * size) { worst = on_d.abs() / size }
+            if !(on_de.abs() <= worst * size) { worst = on_de.abs() / size }
+        }
+        if !(worst < TOLERANCE) { return TOLERANCE }
+        // The modes are worked out from the sites every time. Keeping them up to date by adding
+        // corrections would let rounding errors in the curve grow from leap to leap.
+        spread_flux(l.shape, l.rates, l.landed.flux, mut l.scratch, mut l.off.modes)
+        correct(mut l.next.total, l.off.modes.total, l.landed.modes.total, l.sums[c], past)
+        correct(mut l.next.adp, l.off.modes.adp, l.landed.modes.adp, l.sums_adp[c], past)
+        correct(mut l.next.e, l.off.modes.e, l.landed.modes.e, l.sums[c], past)
+        std.mem.swap(mut l.landed.modes, mut l.off.modes)
+    }
+    std.mem.swap(mut l.u, mut l.next)
+    std.mem.swap(mut d, mut l.d_next)
+    std.mem.swap(mut de, mut l.de_next)
+    l.arrive(m)
+    worst
+}
+
+/// `landed` becomes `now`, and the past moves back by the `m` steps just taken.
+fn Leap.arrive(mut l: Leap, m: f64) {
+    std.mem.swap(mut l.two_ago, mut l.one_ago)
+    std.mem.swap(mut l.one_ago, mut l.now)
+    std.mem.swap(mut l.now, mut l.landed)
+    l.ago = (m, m + l.ago.0)
+}
+
+/// How much a correction of 1 at every wall site, or at every end site, changes the concentration there.
+fn answer(s: Shape, rates: Rates, sums: Sums, c: Curve) -> (f64, f64) {
+    let (nz, nr) = (s.nz, s.nr)
+    let wall = 0.0
+    let cap = 0.0
+    for m in 0..nr {
+        let i = m * nz
+        wall += s.radial[(nr - 1) * nr + m] * s.radial_inv[m * nr + nr - 1] * s.shrink[i] * pushed(sums, c, i)
+    }
+    for k in 0..nz {
+        let i = s.flat * nz + k
+        cap += s.west[k] * s.west[k] * s.shrink[i] * pushed(sums, c, i)
+    }
+    (wall * rates.wall, cap * rates.cap)
+}
+
+fn pushed(s: Sums, c: Curve, i: u64) -> f64 { c.fix[0] * s.p1[i] + c.fix[1] * s.p2[i] + c.fix[2] * s.p3[i] }
+
+/// The correction changes what is at the membrane, which in turn changes the correction. Solves for
+/// the point where they agree, one site at a time. Without this, long leaps overshoot and blow up.
+/// `w` is how much of a correction ends up on the membrane, `g` how much the cell next to it feels.
+fn settle(
+    mut attach: [f64], mut bind: [f64], mut release: [f64],
+    atp: [f64], e: [f64], d: [f64], de: [f64], rates: Rates, w: f64, g: f64,
+) {
+    let n = attach.len()
+    assert bind.len() == n && release.len() == n && atp.len() == n && e.len() == n && d.len() == n && de.len() == n
+    let r_de = rates.release * w
+    let keep = 1.0 / (1.0 + r_de)
+    for i in 0..n {
+        let a_atp = (rates.attach + rates.cooperative * (d[i] + de[i])) * g
+        let a_d = rates.cooperative * atp[i] * w
+        let b_d = rates.bind * e[i] * w
+        let b_e = rates.bind * d[i] * g
+        let r0 = keep * release[i]
+        let a_part = 1.0 / (1.0 + a_atp - a_d)
+        let a0 = a_part * (attach[i] - a_d * r0)
+        let r_b = keep * r_de
+        let a_b = -a_part * a_d * r_b
+        let b = (bind[i] + b_d * a0 + b_e * r0) / (1.0 + b_d * (1.0 - a_b) + b_e * (1.0 - r_b))
+        bind[i] = b
+        release[i] = r0 + r_b * b
+        attach[i] = a0 + a_b * b
+    }
+}
+
+/// Polynomials in step / m: how much each past moment counts, and the correction. `fix` starts at the
+/// first power, the others at the constant.
+@derive(Copy)
+struct Curve { now: [f64; 3], one: [f64; 3], two: [f64; 3], fix: [f64; 3] }
+
+@inline(always)
+fn dot3(a: [f64; 3], b: [f64; 4]) -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+
+@inline(always)
+fn least(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+
+/// What the membrane does in the step that starts from `u`, `d` and `de`. Returns whether the limit in
+/// `react` came into play. It makes a sharp bend that no smooth curve can follow.
+fn look(s: Shape, rates: Rates, u: Modes, d: [f64], de: [f64], mut t: Scratch, mut out: Flux) -> bool {
+    let (nz, nr) = (s.nz, s.nr)
+    let n = nz + 2 * nr
+    // The membrane reacts to what is next to it after this step's spreading and recharging.
+    near_wall(mut t.modes, u.total, u.adp, s.shrink, 1.0 - rates.recharge)
+    near(s, t.modes, mut t.row, mut t.half, mut t.half2, mut t.near_atp)
+    times(mut t.modes, u.e, s.shrink)
+    near(s, t.modes, mut t.row, mut t.half, mut t.half2, mut t.near_e)
+    react(mut out.attach[0..nz], mut out.bind[0..nz], mut out.release[0..nz],
+        t.near_atp[0..nz], t.near_e[0..nz], d[0..nz], de[0..nz], rates, rates.wall)
+    // A corner cell touches the wall and an end. The wall goes first.
+    for (z, i) in [(0u64, nz + nr - 1), (nz - 1, n - 1)] {
+        t.near_atp[i] -= rates.wall * out.attach[z]
+        t.near_e[i] += rates.wall * (out.release[z] - out.bind[z])
+    }
+    react(mut out.attach[nz..n], mut out.bind[nz..n], mut out.release[nz..n],
+        t.near_atp[nz..n], t.near_e[nz..n], d[nz..n], de[nz..n], rates, rates.cap)
+    let half = 0.5 / std.f64.max(rates.wall, rates.cap)
+    let most_d = peak(d)
+    rates.attach + rates.cooperative * (most_d + peak(de)) > half || rates.bind * most_d > half
+        || rates.bind * peak(t.near_e) > 0.5
+}
+
+fn peak(x: [f64]) -> f64 {
+    let n = x.len()
+    let most = std.simd.f64x4.splat(0.0)
+    for i in 0..n / 4 { most = std.simd.f64x4.max(most, std.simd.f64x4.load_slice(x, i * 4)) }
+    let top = std.simd.f64x4.reduce_max(most)
+    for i in n / 4 * 4..n { top = std.f64.max(top, x[i]) }
+    top
+}
+
+fn near_wall(mut out: [f64], total: [f64], adp: [f64], shrink: [f64], keep: f64) {
+    let n = out.len()
+    assert total.len() == n && adp.len() == n && shrink.len() == n
+    for i in 0..n { out[i] = shrink[i] * std.f64.fma(-keep, adp[i], total[i]) }
+}
+
+fn times(mut out: [f64], a: [f64], b: [f64]) {
+    let n = out.len()
+    assert a.len() == n && b.len() == n
+    for i in 0..n { out[i] = a[i] * b[i] }
+}
+
+/// Grid values next to every membrane site.
+fn near(s: Shape, modes: [f64], mut row: [f64], mut half: [f64], mut half2: [f64], mut out: [f64]) {
+    let (nz, nr) = (s.nz, s.nr)
+    clear(mut row)
+    add_columns(mut row, modes, s.radial[(nr - 1) * nr..nr * nr])
+    s.wave(row, mut half, mut half2, mut out[0..nz])
+    clear(mut out[nz..nz + 2 * nr])
+    for m in 0..nr {
+        let ring = modes[m * nz..m * nz + nz]
+        let same = dot(ring[0..s.even], s.west[0..s.even])
+        let opposite = dot(ring[s.even..nz], s.west[s.even..nz])
+        let (west, east) = (same + opposite, same - opposite)
+        for r in 0..nr {
+            out[nz + r] += s.radial[r * nr + m] * west
+            out[nz + nr + r] += s.radial[r * nr + m] * east
+        }
+    }
+}
+
+fn react(
+    mut attach: [f64], mut bind: [f64], mut release: [f64],
+    atp: [f64], e: [f64], d: [f64], de: [f64], rates: Rates, ratio: f64,
+) {
+    let n = attach.len()
+    assert bind.len() == n && release.len() == n && atp.len() == n && e.len() == n && d.len() == n && de.len() == n
+    let half = 0.5 / ratio
+    for i in 0..n {
+        // Each patch may take at most half of what is left, so concentrations stay positive.
+        attach[i] = least(std.f64.fma(rates.cooperative, d[i] + de[i], rates.attach) * atp[i], half * atp[i])
+        bind[i] = least(rates.bind * d[i] * e[i], least(half * e[i], 0.5 * d[i]))
+        release[i] = rates.release * de[i]
+    }
+}
+
+/// What a flux adds to every mode.
+fn spread_flux(s: Shape, rates: Rates, f: Flux, mut t: Scratch, mut out: Modes) {
+    spread_one(s, rates, f.release, f.attach, 1.0, mut t, mut out.total)
+    spread_one(s, rates, f.release, f.attach, 0.0, mut t, mut out.adp)
+    spread_one(s, rates, f.release, f.bind, 1.0, mut t, mut out.e)
+}
+
+/// Modes of `plus - scale * minus` at the membrane.
+fn spread_one(s: Shape, rates: Rates, plus: [f64], minus: [f64], scale: f64, mut t: Scratch, mut out: [f64]) {
+    let (nz, nr) = (s.nz, s.nr)
+    for i in 0..nz { t.side[i] = rates.wall * (plus[i] - scale * minus[i]) }
+    s.unwave(t.side, mut t.half, mut t.half2, mut t.row)
+    for m in 0..nr {
+        let west = 0.0
+        let east = 0.0
+        for r in 0..nr {
+            let v = rates.cap * s.radial_inv[m * nr + r]
+            west += v * (plus[nz + r] - scale * minus[nz + r])
+            east += v * (plus[nz + nr + r] - scale * minus[nz + nr + r])
+        }
+        let (at, x) = (m * nz, s.radial_inv[m * nr + nr - 1])
+        two(mut out[at..at + s.even], t.row[0..s.even], s.west[0..s.even], x, west + east)
+        two(mut out[at + s.even..at + nz], t.row[s.even..nz], s.west[s.even..nz], x, west - east)
+    }
+}
+
+fn two(mut out: [f64], a: [f64], b: [f64], x: f64, y: f64) {
+    let n = out.len()
+    assert a.len() == n && b.len() == n
+    for i in 0..n { out[i] = std.f64.fma(x, a[i], y * b[i]) }
+}
+
+/// Where the modes land if the membrane follows the curve.
+fn predict(mut out: [f64], u: [f64], now: [f64], one: [f64], two: [f64], s: Sums, c: Curve) {
+    let n = out.len()
+    let (all, p0, p1, p2): ([f64], [f64], [f64], [f64]) = (s.all, s.p0, s.p1, s.p2)
+    assert u.len() == n && now.len() == n && one.len() == n && two.len() == n
+    assert all.len() == n && p0.len() == n && p1.len() == n && p2.len() == n
+    let (a, b, e, f, g, h) = (c.now[1], c.one[1], c.two[1], c.now[2], c.one[2], c.two[2])
+    for i in 0..n {
+        let slope = std.f64.fma(a, now[i], std.f64.fma(b, one[i], e * two[i]))
+        let curve = std.f64.fma(f, now[i], std.f64.fma(g, one[i], h * two[i]))
+        out[i] = std.f64.fma(all[i], u[i], std.f64.fma(p0[i], now[i], std.f64.fma(p1[i], slope, p2[i] * curve)))
+    }
+}
+
+fn predict_sites(
+    mut out: [f64], x: [f64], in0: [f64], in1: [f64], in2: [f64], out0: [f64], out1: [f64], out2: [f64],
+    w0: f64, w1: f64, w2: f64,
+) {
+    let n = out.len()
+    assert x.len() == n && in0.len() == n && in1.len() == n && in2.len() == n
+    assert out0.len() == n && out1.len() == n && out2.len() == n
+    for i in 0..n {
+        out[i] = x[i] + w0 * (in0[i] - out0[i]) + w1 * (in1[i] - out1[i]) + w2 * (in2[i] - out2[i])
+    }
+}
+
+/// The curve at one point: a weighted sum of the three past moments.
+fn blend(mut out: [f64], now: [f64], one: [f64], two: [f64], w: [f64; 3]) {
+    let n = out.len()
+    assert now.len() == n && one.len() == n && two.len() == n
+    for i in 0..n { out[i] = std.f64.fma(w[0], now[i], std.f64.fma(w[1], one[i], w[2] * two[i])) }
+}
+
+fn subtract(mut out: [f64], x: [f64]) {
+    let n = out.len()
+    assert x.len() == n
+    for i in 0..n { out[i] -= x[i] }
+}
+
+/// Adds what the membrane did beyond what was assumed before.
+fn correct(mut out: [f64], new: [f64], before: [f64], s: Sums, c: Curve) {
+    let n = out.len()
+    let (p1, p2, p3): ([f64], [f64], [f64]) = (s.p1, s.p2, s.p3)
+    assert new.len() == n && before.len() == n && p1.len() == n && p2.len() == n && p3.len() == n
+    let (a, b, d) = (c.fix[0], c.fix[1], c.fix[2])
+    for i in 0..n {
+        let w = std.f64.fma(a, p1[i], std.f64.fma(b, p2[i], d * p3[i]))
+        out[i] = std.f64.fma(w, new[i] - before[i], out[i])
+    }
+}

@@ -49,6 +49,11 @@ pub struct Sim {
     next_atp: Vec<f64>
     next_adp: Vec<f64>
     next_e: Vec<f64>
+    leap: cell.leap.Leap
+    /// Single steps to take before leaps are tried again. While it is above 0, the grid holds the
+    /// concentrations. When it is 0, `leap` does.
+    single: u64
+    patience: u64
 }
 
 /// Limits for values that arrive from outside, such as the web page.
@@ -85,20 +90,31 @@ pub fn Sim.new(p: Params, grid: Grid) -> Sim {
     for _ in 0..nr {
         for z in 0..nz { atp.push(p.min_d * (if z * 2 < nz { 1.2 } else { 0.8 }) * 0.5) }
     }
+    let dt = 0.2 * h * h / DIFFUSION
+    let wall_ratio = 2.0 * std.f64.PI * RADIUS * h / volume[nr - 1]
+    let adp = atp.clone()
+    let e: Vec<f64> = Vec.filled(n, p.min_e)
+    let d: Vec<f64> = Vec.filled(nz + 2 * nr, 0.0)
+    let de: Vec<f64> = Vec.filled(nz + 2 * nr, 0.0)
+    let leap = cell.leap.Leap.new(nz, nr, DIFFUSION * dt / (h * h), rates(p, dt, wall_ratio, h), atp, adp, e, d, de)
     Sim {
-        p, nz, nr, h
-        dt: 0.2 * h * h / DIFFUSION
+        p, nz, nr, h, dt
         steps: 0
-        adp: atp.clone()
-        atp
-        e: Vec.filled(n, p.min_e)
-        d: Vec.filled(nz + 2 * nr, 0.0)
-        de: Vec.filled(nz + 2 * nr, 0.0)
-        wall_ratio: 2.0 * std.f64.PI * RADIUS * h / volume[nr - 1]
-        volume, inner, outer
+        atp, adp, e, d, de
+        wall_ratio, volume, inner, outer
         next_atp: Vec.filled(n, 0.0)
         next_adp: Vec.filled(n, 0.0)
         next_e: Vec.filled(n, 0.0)
+        leap
+        single: 0, patience: 1000
+    }
+}
+
+fn rates(p: Params, dt: f64, wall_ratio: f64, h: f64) -> cell.leap.Rates {
+    let k = p.speed * dt
+    cell.leap.Rates {
+        attach: ATTACH * k, cooperative: ATTACH_COOPERATIVE * k, bind: MIN_E_BINDING * k
+        release: p.release * k, recharge: NUCLEOTIDE_EXCHANGE * k, wall: wall_ratio, cap: 1.0 / h
     }
 }
 
@@ -213,8 +229,37 @@ pub fn Sim.step(mut s: Sim) {
     s.steps += 1
 }
 
+/// Moves ahead in time.
 pub fn Sim.run(mut s: Sim, seconds: f64) {
-    for _ in 0..(seconds / s.dt).round().to_u64() { s.step() }
+    s.run_membrane(seconds)
+    if s.single == 0 { s.leap.save(mut s.atp, mut s.adp, mut s.e) }
+}
+
+/// Like `run`, but only `d` and `de` are up to date afterwards. That is all a verdict looks at.
+pub fn Sim.run_membrane(mut s: Sim, seconds: f64) {
+    let now = rates(s.p, s.dt, s.wall_ratio, s.h)
+    if !s.leap.same_rates(now) { s.leap.set_rates(now, s.d, s.de) }
+    let left = (seconds / s.dt).round().to_u64()
+    while left > 0 {
+        if s.single == 0 {
+            let still = s.leap.run(mut s.d, mut s.de, left)
+            s.steps += left - still
+            left = still
+            if left > 0 {
+                s.leap.save(mut s.atp, mut s.adp, mut s.e)
+                s.single = s.patience
+                s.patience = std.num.min(s.patience * 2, 64000)
+            }
+        } else {
+            s.step()
+            s.single -= 1
+            left -= 1
+            if s.single == 0 {
+                s.leap.load(s.atp, s.adp, s.e)
+                s.leap.start(s.d, s.de)
+            }
+        }
+    }
 }
 
 /// Total MinD and MinE molecules, wherever they are. Both must never change.

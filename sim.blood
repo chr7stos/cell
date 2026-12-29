@@ -129,19 +129,41 @@ fn diffuse(src: [f64], mut dst: [f64], inner: [f64], outer: [f64], nz: u64, nr: 
         let row = z * nr
         let left = if z > 0 { row - nr } else { row }
         let right = if z + 1 < nz { row + nr } else { row }
-        let here = src[row..row + nr]
-        let west = src[left..left + nr]
-        let east = src[right..right + nr]
-        // The axis and the wall are handled apart so the middle has no branches.
-        dst[row] = here[0] + a * (west[0] + east[0] - 2.0 * here[0] + outer[0] * (here[1] - here[0]))
-        for r in 1..nr - 1 {
-            let c = here[r]
-            let flow = west[r] + east[r] - 2.0 * c
-                + inner[r] * (here[r - 1] - c) + outer[r] * (here[r + 1] - c)
-            dst[row + r] = c + a * flow
-        }
-        let w = nr - 1
-        dst[row + w] = here[w] + a * (west[w] + east[w] - 2.0 * here[w] + inner[w] * (here[w - 1] - here[w]))
+        diffuse_row(
+            mut dst[row..row + nr], src[row..row + nr], src[left..left + nr], src[right..right + nr],
+            inner[0..nr], outer[0..nr], a,
+        )
+    }
+}
+
+// The two loops below take slices and check their lengths once, up front. The compiler can then drop
+// the check on every element, which is what lets it work on several cells per instruction.
+
+fn diffuse_row(
+    mut dst: [f64], here: [f64], west: [f64], east: [f64], inner: [f64], outer: [f64], a: f64,
+) {
+    let nr = dst.len()
+    assert nr >= 2 && here.len() == nr && west.len() == nr && east.len() == nr
+        && inner.len() == nr && outer.len() == nr
+    // The axis and the wall are handled apart so the middle has no branches.
+    dst[0] = here[0] + a * (west[0] + east[0] - 2.0 * here[0] + outer[0] * (here[1] - here[0]))
+    for r in 1..nr - 1 {
+        let c = here[r]
+        let flow = west[r] + east[r] - 2.0 * c
+            + inner[r] * (here[r - 1] - c) + outer[r] * (here[r + 1] - c)
+        dst[r] = c + a * flow
+    }
+    let w = nr - 1
+    dst[w] = here[w] + a * (west[w] + east[w] - 2.0 * here[w] + inner[w] * (here[w - 1] - here[w]))
+}
+
+/// MinD-ADP picks up ATP again: `rate` is the share that does so in one step.
+fn recharge(mut atp: [f64], mut adp: [f64], rate: f64) {
+    assert atp.len() == adp.len()
+    for i in 0..atp.len() {
+        let recharged = rate * adp[i]
+        atp[i] += recharged
+        adp[i] -= recharged
     }
 }
 
@@ -153,11 +175,7 @@ pub fn Sim.step(mut s: Sim) {
     let k = s.p.speed * s.dt
     // Reactions act on the diffused values, and no step may take more than half of what is
     // there, so concentrations stay positive even with extreme settings.
-    for i in 0..s.atp.len() {
-        let recharged = NUCLEOTIDE_EXCHANGE * k * s.next_adp[i]
-        s.next_atp[i] += recharged
-        s.next_adp[i] -= recharged
-    }
+    recharge(mut s.next_atp, mut s.next_adp, NUCLEOTIDE_EXCHANGE * k)
     for i in 0..s.sites.len() {
         let site = s.sites[i]
         let d = s.d[i]

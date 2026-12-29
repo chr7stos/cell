@@ -58,6 +58,33 @@ test "leaps land where single steps do" {
     }
 }
 
+// A leap must not judge its errors by the common protein when the other one is scarce.
+test "leaps keep scarce proteins right" {
+    let s = cell.sim.Sim.new(cell.sim.Params { length: 1.0, min_d: 4000.0, min_e: 5.0, release: 0.05, speed: 1.5 }, cell.sim.Grid.Fine)
+    for _ in 0..50 {
+        s.run(0.2)
+        for x in s.e { assert x >= 0.0 }
+    }
+    let r = cell.verdict.examine(cell.sim.Params { length: 2.0, min_d: 0.00000005 }, cell.sim.Grid.Fine)
+    assert r.verdict == cell.verdict.Verdict.NoWaves
+    assert r.swing < 0.000001
+}
+
+test "single steps and leaps can be mixed" {
+    let mixed = cell.sim.Sim.new(cell.sim.Params {}, cell.sim.Grid.Fine)
+    let steps = cell.sim.Sim.new(cell.sim.Params {}, cell.sim.Grid.Fine)
+    for seconds in [1.0f64, 0.0, 0.5] {
+        mixed.run_membrane(seconds)
+        mixed.step()
+        mixed.run(0.0)
+        for _ in 0..(seconds / steps.dt).round().to_u64() + 1 { steps.step() }
+        for i in 0..steps.atp.len() {
+            assert (mixed.atp[i] - steps.atp[i]).abs() < 0.001
+            assert (mixed.e[i] - steps.e[i]).abs() < 0.001
+        }
+    }
+}
+
 // Every corner of the allowed settings, at the largest time step.
 test "proteins are never created, lost or negative" (seed: u64) {
     for extra in 0..4u64 {

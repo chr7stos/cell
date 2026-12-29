@@ -96,7 +96,7 @@ pub fn Sim.new(p: Params, grid: Grid) -> Sim {
     let e: Vec<f64> = Vec.filled(n, p.min_e)
     let d: Vec<f64> = Vec.filled(nz + 2 * nr, 0.0)
     let de: Vec<f64> = Vec.filled(nz + 2 * nr, 0.0)
-    let leap = cell.leap.Leap.new(nz, nr, DIFFUSION * dt / (h * h), rates(p, dt, wall_ratio, h), atp, adp, e, d, de)
+    let leap = cell.leap.Leap.new(nz, nr, DIFFUSION * dt / (h * h), rates(p, dt, wall_ratio, h))
     Sim {
         p, nz, nr, h, dt
         steps: 0
@@ -106,7 +106,7 @@ pub fn Sim.new(p: Params, grid: Grid) -> Sim {
         next_adp: Vec.filled(n, 0.0)
         next_e: Vec.filled(n, 0.0)
         leap
-        single: 0, patience: 1000
+        single: 1, patience: 1000
     }
 }
 
@@ -190,7 +190,20 @@ fn react(
 @inline(always)
 fn least(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
 
+/// One time step, straight on the grid. `run` gives the same result, but is much faster.
 pub fn Sim.step(mut s: Sim) {
+    s.to_grid()
+    s.grid_step()
+}
+
+/// Makes the grid hold the concentrations, if `leap` does.
+fn Sim.to_grid(mut s: Sim) {
+    if s.single > 0 { return }
+    s.leap.save(mut s.atp, mut s.adp, mut s.e)
+    s.single = 1
+}
+
+fn Sim.grid_step(mut s: Sim) {
     let nz = s.nz
     let a = DIFFUSION * s.dt / (s.h * s.h)
     let k = s.p.speed * s.dt
@@ -238,7 +251,10 @@ pub fn Sim.run(mut s: Sim, seconds: f64) {
 /// Like `run`, but only `d` and `de` are up to date afterwards. That is all a verdict looks at.
 pub fn Sim.run_membrane(mut s: Sim, seconds: f64) {
     let now = rates(s.p, s.dt, s.wall_ratio, s.h)
-    if !s.leap.same_rates(now) { s.leap.set_rates(now, s.d, s.de) }
+    if !s.leap.same_rates(now) { 
+        s.leap.set_rates(now)
+        if s.single == 0 { s.leap.start(s.d, s.de) }
+    }
     let left = (seconds / s.dt).round().to_u64()
     while left > 0 {
         if s.single == 0 {
@@ -246,17 +262,16 @@ pub fn Sim.run_membrane(mut s: Sim, seconds: f64) {
             s.steps += left - still
             left = still
             if left > 0 {
-                s.leap.save(mut s.atp, mut s.adp, mut s.e)
+                s.to_grid()
                 s.single = s.patience
                 s.patience = std.num.min(s.patience * 2, 64000)
             }
         } else {
-            s.step()
+            s.grid_step()
             s.single -= 1
             left -= 1
             if s.single == 0 {
-                s.leap.load(s.atp, s.adp, s.e)
-                s.leap.start(s.d, s.de)
+                s.leap.load(s.atp, s.adp, s.e, s.d, s.de)
             }
         }
     }

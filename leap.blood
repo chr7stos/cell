@@ -1,22 +1,22 @@
-/// Many time steps at once, landing where the single steps would.
+/// Many time steps at once, landing very close to where the single steps would.
 ///
 /// Inside the cell everything is linear: proteins only spread, and MinD-ADP recharges at a fixed rate.
 /// Only the membrane is not. So the inside is kept as diffusion modes, each of which just shrinks by a
 /// fixed factor per step. Over m steps the factor is its m-th power, and what the membrane adds on the
-/// way is a weighted sum. The membrane changes slowly, so a curve through three past moments predicts it.
+/// way is a weighted sum. Given what the membrane does, that is exact.
 ///
-/// Every leap is checked: the membrane is looked at again where it lands. A small difference is
-/// corrected. A large one means the leap was too long, so it is undone and a shorter one is used.
-/// A leap of one step needs no prediction: it is `Sim.step`, only written in modes.
+/// What the membrane does is an estimate. It changes slowly, so a curve through three past moments
+/// predicts it, and every leap is checked by looking at the membrane again where it lands. A small
+/// difference is corrected. A large one means the leap was too long, so it is undone and a shorter one
+/// is used. A leap of one step needs no estimate: it is a single step, only written in modes.
 namespace cell.leap
 
 /// Leap lengths, longest first.
 const LENGTHS: [u64; 12] = [500, 250, 200, 125, 100, 50, 40, 20, 10, 5, 2, 1]
 const SHORTEST: u64 = 11
-/// Largest correction to a membrane density a leap may need, as a share of the density there plus
-/// USUAL_DENSITY (molecules per square micrometre).
+/// Largest correction to MinD or MinDE on the membrane a leap may need, as a share of the highest
+/// density of that same protein. Each has its own scale, or errors in a scarce one would go unseen.
 const TOLERANCE: f64 = 0.000001
-const USUAL_DENSITY: f64 = 100.0
 /// Leaps of one length before a longer one is tried.
 const PATIENCE: u64 = 8
 /// If even a leap this short fails, single steps on the grid are cheaper.
@@ -110,7 +110,8 @@ fn no_moment(sites: u64, n: u64) -> Moment {
 }
 
 /// `a` is the diffusion number: diffusion constant * time step / grid spacing squared.
-pub fn Leap.new(nz: u64, nr: u64, a: f64, rates: Rates, atp: [f64], adp: [f64], e: [f64], d: [f64], de: [f64]) -> Leap {
+/// It knows nothing about the cell yet: `load` comes before the first leap.
+pub fn Leap.new(nz: u64, nr: u64, a: f64, rates: Rates) -> Leap {
     let n = nz * nr
     let sites = nz + 2 * nr
     let l = Leap {
@@ -129,17 +130,17 @@ pub fn Leap.new(nz: u64, nr: u64, a: f64, rates: Rates, atp: [f64], adp: [f64], 
         }
     }
     for m in LENGTHS { l.sums.push(Sums.new(l.shape.shrink, 1.0, m)) }
-    l.load(atp, adp, e)
-    l.set_rates(rates, d, de)
+    l.set_rates(rates)
     l
 }
 
 /// Takes over from the grid.
-pub fn Leap.load(mut l: Leap, atp: [f64], adp: [f64], e: [f64]) {
+pub fn Leap.load(mut l: Leap, atp: [f64], adp: [f64], e: [f64], d: [f64], de: [f64]) {
     for i in 0..atp.len() { l.scratch.modes[i] = atp[i] + adp[i] }
     l.shape.to_modes(l.scratch.modes, mut l.scratch.row, mut l.scratch.half, mut l.scratch.half2, mut l.u.total)
     l.shape.to_modes(adp, mut l.scratch.row, mut l.scratch.half, mut l.scratch.half2, mut l.u.adp)
     l.shape.to_modes(e, mut l.scratch.row, mut l.scratch.half, mut l.scratch.half2, mut l.u.e)
+    l.start(d, de)
 }
 
 fn Shape.new(nz: u64, nr: u64, a: f64) -> Shape {
@@ -357,12 +358,11 @@ fn Shape.to_grid(s: Shape, modes: [f64], mut row: [f64], mut half: [f64], mut ha
     }
 }
 
-/// Uses new reaction rates from now on.
-pub fn Leap.set_rates(mut l: Leap, rates: Rates, d: [f64], de: [f64]) {
+/// Uses new reaction rates from now on. Needs a `start` or `load` before the next leap.
+pub fn Leap.set_rates(mut l: Leap, rates: Rates) {
     l.rates = rates
     l.sums_adp = []
     for m in LENGTHS { l.sums_adp.push(Sums.new(l.shape.shrink, 1.0 - rates.recharge, m)) }
-    l.start(d, de)
 }
 
 /// Forgets the membrane's past. Two leaps of 1 build a new one.
@@ -462,7 +462,7 @@ fn Leap.leap(mut l: Leap, mut d: Vec<f64>, mut de: Vec<f64>, c: u64) -> f64 {
     let (wall, cap) = answer(l.shape, l.rates, l.sums[c], past)
     let worst = 0.0
     for pass in 0..PASSES {
-        if look(l.shape, l.rates, l.next, l.d_next, l.de_next, mut l.scratch, mut l.off.flux) { return TOLERANCE }
+        if !look(l.shape, l.rates, l.next, l.d_next, l.de_next, mut l.scratch, mut l.off.flux) { return TOLERANCE }
         subtract(mut l.off.flux.attach, l.landed.flux.attach)
         subtract(mut l.off.flux.bind, l.landed.flux.bind)
         subtract(mut l.off.flux.release, l.landed.flux.release)
@@ -471,19 +471,22 @@ fn Leap.leap(mut l: Leap, mut d: Vec<f64>, mut de: Vec<f64>, c: u64) -> f64 {
         settle(mut l.off.flux.attach[nz..n], mut l.off.flux.bind[nz..n], mut l.off.flux.release[nz..n],
             l.scratch.near_atp[nz..n], l.scratch.near_e[nz..n], l.d_next[nz..n], l.de_next[nz..n], l.rates, w_fix, cap)
         for i in 0..n {
-            let on_d = w_fix * (l.off.flux.attach[i] - l.off.flux.bind[i])
-            let on_de = w_fix * (l.off.flux.bind[i] - l.off.flux.release[i])
-            l.d_next[i] += on_d
-            l.de_next[i] += on_de
+            l.d_next[i] += w_fix * (l.off.flux.attach[i] - l.off.flux.bind[i])
+            l.de_next[i] += w_fix * (l.off.flux.bind[i] - l.off.flux.release[i])
             l.landed.flux.attach[i] += l.off.flux.attach[i]
             l.landed.flux.bind[i] += l.off.flux.bind[i]
             l.landed.flux.release[i] += l.off.flux.release[i]
-            // Written so that NaN counts as a large correction too.
-            let size = USUAL_DENSITY + l.d_next[i].abs() + l.de_next[i].abs()
-            if !(on_d.abs() <= worst * size) { worst = on_d.abs() / size }
-            if !(on_de.abs() <= worst * size) { worst = on_de.abs() / size }
         }
-        if !(worst < TOLERANCE) { return TOLERANCE }
+        let (most_d, most_de) = (peak(l.d_next), peak(l.de_next))
+        for i in 0..n {
+            let on_d = w_fix * (l.off.flux.attach[i] - l.off.flux.bind[i]).abs()
+            let on_de = w_fix * (l.off.flux.bind[i] - l.off.flux.release[i]).abs()
+            // Written so that NaN fails too.
+            if !(on_d <= TOLERANCE * most_d && on_de <= TOLERANCE * most_de) { return TOLERANCE }
+            if !(l.d_next[i] >= 0.0 && l.de_next[i] >= 0.0) { return TOLERANCE }
+            if on_d > worst * most_d { worst = on_d / most_d }
+            if on_de > worst * most_de { worst = on_de / most_de }
+        }
         // The modes are worked out from the sites every time. Keeping them up to date by adding
         // corrections would let rounding errors in the curve grow from leap to leap.
         spread_flux(l.shape, l.rates, l.landed.flux, mut l.scratch, mut l.off.modes)
@@ -508,6 +511,8 @@ fn Leap.arrive(mut l: Leap, m: f64) {
 }
 
 /// How much a correction of 1 at every wall site, or at every end site, changes the concentration there.
+/// An approximation, since real corrections differ from site to site. It only has to be close enough for
+/// `settle` to converge.
 fn answer(s: Shape, rates: Rates, sums: Sums, c: Curve) -> (f64, f64) {
     let (nz, nr) = (s.nz, s.nr)
     let wall = 0.0
@@ -564,8 +569,9 @@ fn dot3(a: [f64; 3], b: [f64; 4]) -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[
 @inline(always)
 fn least(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
 
-/// What the membrane does in the step that starts from `u`, `d` and `de`. Returns whether the limit in
-/// `react` came into play. It makes a sharp bend that no smooth curve can follow.
+/// What the membrane does in the step that starts from `u`, `d` and `de`. Returns whether a
+/// leap may end here: not if something ran out, and not if the limit in `react` came into play, which
+/// makes a sharp bend that no smooth curve can follow.
 fn look(s: Shape, rates: Rates, u: Modes, d: [f64], de: [f64], mut t: Scratch, mut out: Flux) -> bool {
     let (nz, nr) = (s.nz, s.nr)
     let n = nz + 2 * nr
@@ -585,8 +591,14 @@ fn look(s: Shape, rates: Rates, u: Modes, d: [f64], de: [f64], mut t: Scratch, m
         t.near_atp[nz..n], t.near_e[nz..n], d[nz..n], de[nz..n], rates, rates.cap)
     let half = 0.5 / std.f64.max(rates.wall, rates.cap)
     let most_d = peak(d)
-    rates.attach + rates.cooperative * (most_d + peak(de)) > half || rates.bind * most_d > half
+    let limited = rates.attach + rates.cooperative * (most_d + peak(de)) > half || rates.bind * most_d > half
         || rates.bind * peak(t.near_e) > 0.5
+    !limited && none_negative(t.near_atp) && none_negative(t.near_e)
+}
+
+fn none_negative(x: [f64]) -> bool {
+    for v in x { if !(v >= 0.0) { return false } }
+    true
 }
 
 fn peak(x: [f64]) -> f64 {

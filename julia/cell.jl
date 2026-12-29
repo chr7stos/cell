@@ -26,7 +26,7 @@ mutable struct Sim
     const h::Float64
     const dt::Float64
     steps::Int
-    atp::Matrix{Float64}      # (z, r): z varies fastest; Blood stores r fastest
+    atp::Matrix{Float64}      # (z, r): z varies fastest, same memory order as Blood
     adp::Matrix{Float64}
     e::Matrix{Float64}
     const d::Vector{Float64}  # nz side sites, then nr sites on each end cap

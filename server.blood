@@ -24,9 +24,13 @@ pub fn frame(s: cell.sim.Sim) -> Frame {
     let min_e: Vec<i64> = []
     let wall_d: Vec<i64> = []
     let wall_e: Vec<i64> = []
-    for i in 0..s.atp.len() {
-        min_d.push((s.atp[i] + s.adp[i]).round().to_i64())
-        min_e.push(s.e[i].round().to_i64())
+    // The page draws one slice of the cell after another, so r varies fastest there.
+    for z in 0..s.nz {
+        for r in 0..s.nr {
+            let i = r * s.nz + z
+            min_d.push((s.atp[i] + s.adp[i]).round().to_i64())
+            min_e.push(s.e[i].round().to_i64())
+        }
     }
     for i in 0..s.d.len() {
         wall_d.push((s.d[i] + s.de[i]).round().to_i64())

@@ -67,8 +67,7 @@ Both versions have been tuned since the first commit. Time for one normal cell:
 | 1 | **3.2 s** | 3.1 s | [Orestis Ioannou](https://github.com/oorestisime) moved [two hot loops](https://github.com/chr7stos/cell/pull/1) into functions that check array lengths once, so the compiler can use SIMD. Bounds checks stay on |
 | 2 | 3.2 s | **1.7 s** | Grid stored along the cell's length, four loops merged into one, multiply and add fused. Bounds checks stay off in the hot loops |
 
-The round 2 ideas have not been tried in Blood. They would probably speed it up too. Pull requests in
-any language are welcome: same physics, same results.
+Pull requests in any language are welcome: same physics, same results.
 
 ### Do they agree?
 
@@ -99,8 +98,8 @@ Yes, on every cell tested: same outcome, with wave timing and strength equal to 
 
 ### How fair is this?
 
-- Not a pure language contest. Julia now uses a better memory layout than Blood, and turns bounds checks
-  off in its busiest loops. Blood keeps its checks on.
+- Not a pure language contest. Both now use the same memory layout, but Julia turns bounds checks off in
+  its busiest loops. Blood keeps its checks on.
 - A plain, untuned C version took about 4.6 s, slower than both. Tuning matters more here than the language.
 - The Julia code is written more compactly, which accounts for some of the difference in length.
 - This is one program on one computer. It says nothing about other kinds of work.

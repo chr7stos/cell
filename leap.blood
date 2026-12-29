@@ -495,6 +495,8 @@ fn Leap.leap(mut l: Leap, mut d: Vec<f64>, mut de: Vec<f64>, c: u64) -> f64 {
         correct(mut l.next.e, l.off.modes.e, l.landed.modes.e, l.sums[c], past)
         std.mem.swap(mut l.landed.modes, mut l.off.modes)
     }
+    // `run` takes exactly TOLERANCE for a failed leap, so it must not get that from one that went ahead.
+    if !(worst < TOLERANCE) { return TOLERANCE }
     std.mem.swap(mut l.u, mut l.next)
     std.mem.swap(mut d, mut l.d_next)
     std.mem.swap(mut de, mut l.de_next)

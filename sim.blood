@@ -190,7 +190,7 @@ fn react(
 @inline(always)
 fn least(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
 
-/// One time step, straight on the grid. `run` gives the same result, but is much faster.
+/// One time step, straight on the grid. `run` gives very nearly the same result, much faster.
 pub fn Sim.step(mut s: Sim) {
     s.to_grid()
     s.grid_step()
@@ -251,7 +251,7 @@ pub fn Sim.run(mut s: Sim, seconds: f64) {
 /// Like `run`, but only `d` and `de` are up to date afterwards. That is all a verdict looks at.
 pub fn Sim.run_membrane(mut s: Sim, seconds: f64) {
     let now = rates(s.p, s.dt, s.wall_ratio, s.h)
-    if !s.leap.same_rates(now) { 
+    if !s.leap.same_rates(now) {
         s.leap.set_rates(now)
         if s.single == 0 { s.leap.start(s.d, s.de) }
     }

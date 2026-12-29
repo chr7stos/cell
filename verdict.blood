@@ -34,7 +34,7 @@ const ENOUGH_TURNS: u64 = 5
 
 pub fn examine(p: cell.sim.Params, grid: cell.sim.Grid) -> Report {
     let s = cell.sim.Sim.new(p, grid)
-    s.run(WARM_UP)
+    s.run_membrane(WARM_UP)
     let samples = (STRETCH / SAMPLE).to_u64()
     let sum: Vec<f64> = Vec.filled(s.nz, 0.0)
     // The sum up to the latest whole cycle. A part cycle would favour one end of the cell.
@@ -47,7 +47,7 @@ pub fn examine(p: cell.sim.Params, grid: cell.sim.Grid) -> Report {
     for _ in 0..MAX_STRETCHES {
         swing = 0.0
         for _ in 0..samples {
-            s.run(SAMPLE)
+            s.run_membrane(SAMPLE)
             let q = s.polarity()
             swing = std.f64.max(swing, q.abs())
             let now: f64 = if q > 0.05 { 1.0 } else if q < -0.05 { -1.0 } else { side }

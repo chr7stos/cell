@@ -19,14 +19,14 @@ with a second version in [Julia](https://julialang.org) to check the results and
 
 ## Is Blood the right language for this?
 
-**For the science, no. Use Julia.** For the same physics, the tuned Julia is 1.5× faster, takes about half
-the code, and gives you a mature scientific ecosystem to build on. The reasons, in order of weight:
+**For the science, no. Use Julia.** For the same physics, Julia takes about half the code
+and gives you a mature scientific ecosystem to build on. The reasons, in order of weight:
 
 1. **You write everything yourself.** I found no equation solvers, stochastic simulators or scientific
    plotting in Blood's own packages. This project's solver is hand-written. That is fine for one small
    model and a poor use of time for the next ten.
-2. **It was slower at number crunching.** 3.1 s against 2.1 s for one cell, with array bounds checks on
-   in both. See [the race](#the-race).
+2. **Speed is not a reason either way.** After several rounds of tuning they are close: 1.24 s for Julia
+   against 1.33 s for Blood, both with array bounds checks on. See [the race](#the-race).
 3. **The next steps are harder.** Random molecular noise, 3D and GPU computing all have existing
    Julia packages. In Blood they would mostly start from zero.
 4. **It is pre-alpha.** Syntax and libraries change between releases, and the ownership checker has
@@ -35,7 +35,7 @@ the code, and gives you a mature scientific ecosystem to build on. The reasons, 
 
 **For the app around the science, Blood is a reasonable choice.** The physics, the parallel search and
 the web server compile into one 0.9 MB program that starts almost instantly. It runs the normal cell
-about 140× faster than real time, so the speed gap only shows in the search.
+over 300× faster than real time.
 
 **So why do it in Blood at all?** To find out where a new language holds up on a real problem instead
 of a toy one. If you want to study cells, start from the Julia version. If you want to study Blood,
@@ -49,12 +49,13 @@ Same equations, same grid, same time steps. Measured on an Apple M5 Max with Blo
 
 | | Blood | Julia | Better |
 |---|---|---|---|
-| One normal cell | 3.1 s | **2.1 s** | Julia, 1.5× |
-| Full failure search, 18 threads | 14.2 s | **8.7 s** | Julia, 1.6× |
-| Start up and simulate a tiny cell | **0.20 s** | 0.96 s | Blood |
-| Memory for that tiny cell | **2 MB** | 329 MB | Blood |
+| One normal cell | 1.33 s | **1.24 s** | Julia, 1.07× |
+| Full failure search, 18 threads | about 6 s | about 6 s | About even |
+| Start-up, standalone program | **8 ms** | 29 ms | Blood |
+| Memory for a small cell, standalone program | **2 MB** | 15 MB | Blood |
 | Lines of code, physics and search | about 390 | **about 200** | Julia |
-| What a user needs | **one 0.9 MB program and a web page** | a 786 MB Julia install and the code | Blood |
+| Command-line program to ship | **0.3 MB** | 41 MB folder built with [JuliaC](https://github.com/JuliaLang/JuliaC.jl), over half of it an [unused maths library](https://github.com/JuliaLang/JuliaC.jl/issues/219) | Blood |
+| Whole app to ship | **0.9 MB program and a web page** | No web page written | |
 
 ### The race
 
@@ -64,26 +65,26 @@ Both versions have been tuned since the first commit. Time for one normal cell:
 |---|---|---|---|
 | Start | 6.0 s | 3.1 s | Direct ports of each other |
 | 1 | **3.2 s** | 3.1 s | [Orestis Ioannou](https://github.com/oorestisime) moved [two hot loops](https://github.com/chr7stos/cell/pull/1) into functions that check array lengths once, so the compiler can use SIMD. Bounds checks stay on |
-| 2 | 3.2 s | **1.7 s** | Grid stored along the cell's length, four loops merged into one, multiply and add fused. Bounds checks stay off in the hot loops |
-| 3 | 3.1 s | **2.1 s** | Julia's bounds checks back on. The hot loops take whole columns and check their lengths once, the same idea as round 1. With the round 2 code, turning the checks on had cost 5.2 s |
+| 2, Julia | 3.2 s | **1.7 s** | Grid stored along the cell's length, four loops merged into one, multiply and add fused. Bounds checks stay off in the hot loops |
+| 2, Blood | **1.3 s** | 1.7 s | Orestis brought [the same layout and a single loop per ring](https://github.com/chr7stos/cell/pull/2) to Blood, with bounds checks on |
+| 3, Julia | 1.33 s | **1.24 s** | Track total MinD instead of the ATP form, so recharging needs no extra work; update five rings per loop; one checked view per block. No `@inbounds` left |
 
-The round 2 memory layout has not been tried in Blood. It would probably speed it up too. Pull requests in
-any language are welcome: same physics, same results.
+The round 3 ideas have not been tried in Blood. Pull requests in any language are welcome: same physics, same results.
 
 ### Do they agree?
 
 Yes, on every cell tested: same outcome, with wave timing and strength equal to about one part in a million.
 
-| Cell | Outcome | Wave cycle | Blood | Julia | Julia faster by |
+| Cell | Outcome | Wave cycle | Blood | Julia | Faster |
 |---|---|---|---|---|---|
-| Normal | Finds its middle | 35.8 s | 3.1 s | 2.1 s | 1.5× |
-| No MinE | Waves die out | none | 3.1 s | 2.1 s | 1.5× |
-| MinE +2% | Waves die out | none | 3.1 s | 2.1 s | 1.5× |
-| MinD −2% | Waves die out | none | 3.1 s | 2.1 s | 1.5× |
-| Too short, 2 µm | Waves die out | none | 1.6 s | 1.3 s | 1.2× |
-| Long, 6.2 µm | Waves, but no clear dip at the middle | 55.3 s | 4.8 s | 2.9 s | 1.7× |
-| Reactions 25% slower | Waves, but no clear dip at the middle | 43.9 s | 3.2 s | 2.1 s | 1.5× |
-| Reactions 2× faster | Finds its middle | 24.7 s | 3.1 s | 2.1 s | 1.5× |
+| Normal | Finds its middle | 35.8 s | 1.3 s | 1.2 s | Julia, 1.1× |
+| No MinE | Waves die out | none | 1.3 s | 1.2 s | Julia, 1.1× |
+| MinE +2% | Waves die out | none | 1.4 s | 1.2 s | Julia, 1.1× |
+| MinD −2% | Waves die out | none | 1.4 s | 1.2 s | Julia, 1.1× |
+| Too short, 2 µm | Waves die out | none | 0.8 s | 0.7 s | Julia, 1.1× |
+| Long, 6.2 µm | Waves, but no clear dip at the middle | 55.3 s | 2.0 s | 1.7 s | Julia, 1.2× |
+| Reactions 25% slower | Waves, but no clear dip at the middle | 43.9 s | 1.4 s | 1.2 s | Julia, 1.1× |
+| Reactions 2× faster | Finds its middle | 24.7 s | 1.4 s | 1.2 s | Julia, 1.1× |
 
 `julia julia/compare.jl` reruns this table and fails if the two versions stop agreeing.
 
@@ -93,13 +94,16 @@ Yes, on every cell tested: same outcome, with wave timing and strength equal to 
 |---|---|---|---|
 | Scientific libraries | None found for this kind of model | [Catalyst](https://pmc.ncbi.nlm.nih.gov/articles/PMC10584191/) for reaction networks, with random noise | Julia |
 | Apple GPU computing | Low-level building blocks, plus an [experimental community library](https://github.com/sendilkumarn/blood-warp) | [Metal.jl](https://github.com/JuliaGPU/Metal.jl), 32-bit numbers only | Julia |
-| Small standalone programs | Built in | [Experimental](https://lwn.net/SubscriberLink/1044280/2a9e1e787b445667) | Blood |
+| Small standalone programs | Built in | [JuliaC](https://github.com/JuliaLang/JuliaC.jl), tested here | Blood |
 | Browser use | Compiles to WebAssembly | Not looked into | |
 | Stability | Pre-alpha, no compatibility promise before 1.0 | Mature, past 1.0 | Julia |
 
 ### How fair is this?
 
-- Not a pure language contest. Julia now uses a better memory layout than Blood. Both keep bounds checks on.
+- Not a pure language contest. Julia currently has a small change to the maths that Blood doesn't. The
+  results still agree.
+- Both keep bounds checks on. Running Julia with `--check-bounds=yes` also turns on checks inside Julia's
+  own library, which its compiler can't remove here; that takes 4.1 s.
 - A plain, untuned C version took about 4.6 s, slower than both. Tuning matters more here than the language.
 - The Julia code is written more compactly, which accounts for some of the difference in length.
 - This is one program on one computer. It says nothing about other kinds of work.
@@ -127,7 +131,7 @@ And what got in the way:
 
 ## What Julia does well
 
-- **Numerical speed.** The port was faster than the first Blood version on its first working run, and tuning made it 1.5× faster again, with bounds checks on.
+- **Numerical speed with little effort.** The port was faster than the first Blood version on its first working run.
 - **Code that looks like the maths,** and much less of it.
 - **Libraries for the next step:** differential equations, random noise, plotting, GPU computing.
 - **Exploring.** Change a function in a running session and try it straight away.
@@ -197,7 +201,8 @@ Needs [Julia](https://julialang.org/downloads/), tested with 1.13.6. No packages
 ```sh
 julia julia/run.jl                  # one normal cell
 julia -t auto julia/run.jl search   # smallest changes that break it
-julia julia/compare.jl              # check both versions agree, about 45 s; needs Blood too
+julia julia/build.jl <new folder>   # standalone program; needs the JuliaC package
+julia julia/compare.jl              # check both versions agree, about 30 s; needs Blood too
 ```
 
 ### Files

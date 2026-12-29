@@ -27,15 +27,6 @@ pub struct Params {
 @derive(Copy, Eq)
 pub enum Grid { Fine, Coarse }
 
-/// A patch of membrane touching one grid cell.
-@derive(Copy)
-struct Site {
-    at: u64
-    area: f64
-    /// Membrane area divided by the volume of the grid cell it touches.
-    ratio: f64
-}
-
 pub struct Sim {
     pub p: Params
     pub nz: u64
@@ -43,15 +34,16 @@ pub struct Sim {
     pub h: f64
     pub dt: f64
     pub steps: u64
-    /// Bulk concentrations, row by row: index = z * nr + r.
+    /// Bulk concentrations, one ring after another from the axis out: index = r * nz + z.
     pub atp: Vec<f64>
     pub adp: Vec<f64>
     pub e: Vec<f64>
     /// Membrane densities: nz side sites, then nr sites on each end cap.
     pub d: Vec<f64>
     pub de: Vec<f64>
-    sites: Vec<Site>
     volume: Vec<f64>
+    /// Side wall area divided by the volume of the grid cell it touches.
+    wall_ratio: f64
     inner: Vec<f64>
     outer: Vec<f64>
     next_atp: Vec<f64>
@@ -88,22 +80,10 @@ pub fn Sim.new(p: Params, grid: Grid) -> Sim {
         inner.push(x / (x + 0.5))
         outer.push(if r + 1 < nr { (x + 1.0) / (x + 0.5) } else { 0.0 })
     }
-    let sites: Vec<Site> = []
-    let side = 2.0 * std.f64.PI * RADIUS * h
-    for z in 0..nz {
-        sites.push(Site { at: z * nr + nr - 1, area: side, ratio: side / volume[nr - 1] })
-    }
-    for end in 0..2u64 {
-        for r in 0..nr {
-            let area = volume[r] / h
-            sites.push(Site { at: end * (nz - 1) * nr + r, area, ratio: area / volume[r] })
-        }
-    }
     let atp: Vec<f64> = []
     // A slight excess of MinD on the left breaks the symmetry; the pattern has to do the rest.
-    for z in 0..nz {
-        let bias = if z * 2 < nz { 1.2 } else { 0.8 }
-        for _ in 0..nr { atp.push(p.min_d * bias * 0.5) }
+    for _ in 0..nr {
+        for z in 0..nz { atp.push(p.min_d * (if z * 2 < nz { 1.2 } else { 0.8 }) * 0.5) }
     }
     Sim {
         p, nz, nr, h
@@ -112,9 +92,10 @@ pub fn Sim.new(p: Params, grid: Grid) -> Sim {
         adp: atp.clone()
         atp
         e: Vec.filled(n, p.min_e)
-        d: Vec.filled(sites.len(), 0.0)
-        de: Vec.filled(sites.len(), 0.0)
-        sites, volume, inner, outer
+        d: Vec.filled(nz + 2 * nr, 0.0)
+        de: Vec.filled(nz + 2 * nr, 0.0)
+        wall_ratio: 2.0 * std.f64.PI * RADIUS * h / volume[nr - 1]
+        volume, inner, outer
         next_atp: Vec.filled(n, 0.0)
         next_adp: Vec.filled(n, 0.0)
         next_e: Vec.filled(n, 0.0)
@@ -123,79 +104,108 @@ pub fn Sim.new(p: Params, grid: Grid) -> Sim {
 
 pub fn Sim.time(s: Sim) -> f64 { s.steps.to_f64() * s.dt }
 
-/// One explicit diffusion step in cylindrical coordinates with sealed walls.
-fn diffuse(src: [f64], mut dst: [f64], inner: [f64], outer: [f64], nz: u64, nr: u64, a: f64) {
-    for z in 0..nz {
-        let row = z * nr
-        let left = if z > 0 { row - nr } else { row }
-        let right = if z + 1 < nz { row + nr } else { row }
-        diffuse_row(
-            mut dst[row..row + nr], src[row..row + nr], src[left..left + nr], src[right..right + nr],
-            inner[0..nr], outer[0..nr], a,
-        )
-    }
+/// How much of itself and of each neighbour a grid cell holds after one diffusion step.
+@derive(Copy)
+struct Mix { keep: f64, along: f64, inner: f64, outer: f64 }
+
+@inline(always)
+fn mixed(m: Mix, here: f64, west: f64, east: f64, inner: f64, outer: f64) -> f64 {
+    std.f64.fma(m.keep, here, std.f64.fma(m.along, west + east, std.f64.fma(m.inner, inner, m.outer * outer)))
 }
 
-// The two loops below take slices and check their lengths once, up front. The compiler can then drop
+// The two hot loops take slices and check their lengths once, up front. The compiler can then drop
 // the check on every element, which is what lets it work on several cells per instruction.
 
-fn diffuse_row(
-    mut dst: [f64], here: [f64], west: [f64], east: [f64], inner: [f64], outer: [f64], a: f64,
+/// One explicit diffusion step for one ring, given the rings just inside (`_in`) and outside (`_out`)
+/// it. MinD-ADP then picks up ATP again: `rate` is the share that does so.
+fn spread(
+    mut next_atp: [f64], mut next_adp: [f64], mut next_e: [f64],
+    atp: [f64], atp_in: [f64], atp_out: [f64],
+    adp: [f64], adp_in: [f64], adp_out: [f64],
+    e: [f64], e_in: [f64], e_out: [f64],
+    m: Mix, rate: f64,
 ) {
-    let nr = dst.len()
-    assert nr >= 2 && here.len() == nr && west.len() == nr && east.len() == nr
-        && inner.len() == nr && outer.len() == nr
-    // The axis and the wall are handled apart so the middle has no branches.
-    dst[0] = here[0] + a * (west[0] + east[0] - 2.0 * here[0] + outer[0] * (here[1] - here[0]))
-    for r in 1..nr - 1 {
-        let c = here[r]
-        let flow = west[r] + east[r] - 2.0 * c
-            + inner[r] * (here[r - 1] - c) + outer[r] * (here[r + 1] - c)
-        dst[r] = c + a * flow
+    let n = next_atp.len()
+    assert n >= 2 && next_adp.len() == n && next_e.len() == n
+    assert atp.len() == n && atp_in.len() == n && atp_out.len() == n
+    assert adp.len() == n && adp_in.len() == n && adp_out.len() == n
+    assert e.len() == n && e_in.len() == n && e_out.len() == n
+    // The ends are sealed: there, a cell is its own neighbour. They go first, apart from the rest, so
+    // the long loop has no branches.
+    let last = n - 1
+    for (z, west, east) in [(0u64, 0u64, 1u64), (last, last - 1, last)] {
+        let t = mixed(m, adp[z], adp[west], adp[east], adp_in[z], adp_out[z])
+        next_atp[z] = std.f64.fma(rate, t, mixed(m, atp[z], atp[west], atp[east], atp_in[z], atp_out[z]))
+        next_adp[z] = std.f64.fma(-rate, t, t)
+        next_e[z] = mixed(m, e[z], e[west], e[east], e_in[z], e_out[z])
     }
-    let w = nr - 1
-    dst[w] = here[w] + a * (west[w] + east[w] - 2.0 * here[w] + inner[w] * (here[w - 1] - here[w]))
+    for z in 1..last {
+        let t = mixed(m, adp[z], adp[z - 1], adp[z + 1], adp_in[z], adp_out[z])
+        next_atp[z] = std.f64.fma(rate, t, mixed(m, atp[z], atp[z - 1], atp[z + 1], atp_in[z], atp_out[z]))
+        next_adp[z] = std.f64.fma(-rate, t, t)
+        next_e[z] = mixed(m, e[z], e[z - 1], e[z + 1], e_in[z], e_out[z])
+    }
 }
 
-/// MinD-ADP picks up ATP again: `rate` is the share that does so in one step.
-fn recharge(mut atp: [f64], mut adp: [f64], rate: f64) {
-    assert atp.len() == adp.len()
-    for i in 0..atp.len() {
-        let recharged = rate * adp[i]
-        atp[i] += recharged
-        adp[i] -= recharged
+/// Reactions on a row of membrane patches and the grid cells they touch. `ratio` is the area of a
+/// patch divided by the volume of its grid cell.
+fn react(
+    mut d: [f64], mut de: [f64], mut atp: [f64], mut adp: [f64], mut e: [f64],
+    k: f64, release_rate: f64, ratio: f64,
+) {
+    let n = d.len()
+    assert de.len() == n && atp.len() == n && adp.len() == n && e.len() == n
+    let half = 0.5 / ratio
+    for i in 0..n {
+        // Each patch may take at most half of what is left, so concentrations stay positive even
+        // with extreme settings.
+        let attach = least((ATTACH + ATTACH_COOPERATIVE * (d[i] + de[i])) * k * atp[i], half * atp[i])
+        let bind = least(MIN_E_BINDING * k * d[i] * e[i], least(half * e[i], 0.5 * d[i]))
+        let release = release_rate * de[i]
+        d[i] = d[i] + attach - bind
+        de[i] = de[i] + bind - release
+        atp[i] -= attach * ratio
+        adp[i] += release * ratio
+        e[i] += (release - bind) * ratio
     }
 }
+
+/// `std.f64.min` without its rules for NaN and signed zero, which cost extra instructions.
+@inline(always)
+fn least(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
 
 pub fn Sim.step(mut s: Sim) {
+    let nz = s.nz
     let a = DIFFUSION * s.dt / (s.h * s.h)
-    diffuse(s.atp, mut s.next_atp, s.inner, s.outer, s.nz, s.nr, a)
-    diffuse(s.adp, mut s.next_adp, s.inner, s.outer, s.nz, s.nr, a)
-    diffuse(s.e, mut s.next_e, s.inner, s.outer, s.nz, s.nr, a)
     let k = s.p.speed * s.dt
-    // Reactions act on the diffused values, and no step may take more than half of what is
-    // there, so concentrations stay positive even with extreme settings.
-    recharge(mut s.next_atp, mut s.next_adp, NUCLEOTIDE_EXCHANGE * k)
-    for i in 0..s.sites.len() {
-        let site = s.sites[i]
-        let d = s.d[i]
-        let de = s.de[i]
-        let atp = s.next_atp[site.at]
-        let e = s.next_e[site.at]
-        let attach = std.f64.min(
-            (ATTACH + ATTACH_COOPERATIVE * (d + de)) * k * atp,
-            0.5 * atp / site.ratio,
+    for r in 0..s.nr {
+        // At the axis and the wall one weight is zero, so that neighbour is never used.
+        let here = r * nz
+        let inner = if r > 0 { here - nz } else { here }
+        let outer = if r + 1 < s.nr { here + nz } else { here }
+        let m = Mix {
+            keep: 1.0 - a * (2.0 + s.inner[r] + s.outer[r])
+            along: a
+            inner: a * s.inner[r]
+            outer: a * s.outer[r]
+        }
+        spread(
+            mut s.next_atp[here..here + nz], mut s.next_adp[here..here + nz], mut s.next_e[here..here + nz],
+            s.atp[here..here + nz], s.atp[inner..inner + nz], s.atp[outer..outer + nz],
+            s.adp[here..here + nz], s.adp[inner..inner + nz], s.adp[outer..outer + nz],
+            s.e[here..here + nz], s.e[inner..inner + nz], s.e[outer..outer + nz],
+            m, NUCLEOTIDE_EXCHANGE * k,
         )
-        let bind = std.f64.min(
-            MIN_E_BINDING * d * k * e,
-            std.f64.min(0.5 * e / site.ratio, 0.5 * d),
-        )
-        let release = s.p.release * k * de
-        s.d[i] = d + attach - bind
-        s.de[i] = de + bind - release
-        s.next_atp[site.at] -= attach * site.ratio
-        s.next_adp[site.at] += release * site.ratio
-        s.next_e[site.at] += (release - bind) * site.ratio
+    }
+    let rate = s.p.release * k
+    let wall = (s.nr - 1) * nz
+    react(mut s.d[0..nz], mut s.de[0..nz], mut s.next_atp[wall..wall + nz],
+        mut s.next_adp[wall..wall + nz], mut s.next_e[wall..wall + nz], k, rate, s.wall_ratio)
+    for i in 0..2 * s.nr {
+        let at = if i < s.nr { i * nz } else { (i - s.nr) * nz + nz - 1 }
+        let site = nz + i
+        react(mut s.d[site..site + 1], mut s.de[site..site + 1], mut s.next_atp[at..at + 1],
+            mut s.next_adp[at..at + 1], mut s.next_e[at..at + 1], k, rate, 1.0 / s.h)
     }
     std.mem.swap(mut s.atp, mut s.next_atp)
     std.mem.swap(mut s.adp, mut s.next_adp)
@@ -212,13 +222,14 @@ pub fn Sim.totals(s: Sim) -> (f64, f64) {
     let d = 0.0
     let e = 0.0
     for i in 0..s.atp.len() {
-        let v = s.volume[i % s.nr]
+        let v = s.volume[i / s.nz]
         d += (s.atp[i] + s.adp[i]) * v
         e += s.e[i] * v
     }
-    for i in 0..s.sites.len() {
-        d += (s.d[i] + s.de[i]) * s.sites[i].area
-        e += s.de[i] * s.sites[i].area
+    for i in 0..s.d.len() {
+        let area = if i < s.nz { 2.0 * std.f64.PI * RADIUS * s.h } else { s.volume[(i - s.nz) % s.nr] / s.h }
+        d += (s.d[i] + s.de[i]) * area
+        e += s.de[i] * area
     }
     (d, e)
 }
